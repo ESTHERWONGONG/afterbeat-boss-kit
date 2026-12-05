@@ -1,0 +1,144 @@
+using UnityEngine;
+
+namespace MidnightMusicRoom
+{
+    public sealed partial class FreeRhythmCombatController
+    {
+        bool routeCameraOwned, stairEstablishSeen, stairEstablishConsumed, bossApproachRear;
+        float routeSavedYaw, routeSavedPitch;
+        double stairEstablishAt;
+        int routeCameraMode;
+        public bool RouteCameraOwnsLook => bossApproachRear || (routeCameraOwned && routeCameraMode != 2);
+        public string RouteCameraState => routeCameraMode == 1 ? "E_Establishing" : routeCameraMode == 2 ? "E_RearRaised" : "Normal";
+        public double StairEstablishElapsed => Clock == null || !stairEstablishSeen ? 0 : stairEstablishConsumed ? 2.4 : System.Math.Max(0, Clock.AudioElapsed - stairEstablishAt);
+
+        // The F staircase's collision treads stay discrete. Only its camera follows this slope.
+        public static float DescendingCameraFloor(float worldX)
+        {
+            float start = ClockyardOrigin.x + ClockyardRouteGeometry.StairStartCell * ChoirCell;
+            float end = ClockyardOrigin.x + ClockyardRouteGeometry.StairEndCell * ChoirCell;
+            return ClockyardOrigin.y - Mathf.InverseLerp(start, end, worldX) * ClockyardRouteGeometry.LowerDrop;
+        }
+
+        void ResetRouteCameraPresentation(bool forgetIntroduction)
+        {
+            routeCameraOwned = bossApproachRear = false; routeCameraMode = 0;
+            if (forgetIntroduction) { stairEstablishSeen = stairEstablishConsumed = false; stairEstablishAt = 0; }
+            // A checkpoint restart begins a new DSP clock; the already-seen shot belongs to the run,
+            // not its old song timestamp. Even an interrupted first viewing is not replayed on retry.
+            else if (stairEstablishSeen) stairEstablishConsumed = true;
+            if (CameraRig) { CameraRig.phaseShotWeight = CameraRig.airShotWeight = CameraRig.majorTellWeight = 0; CameraRig.ResetRoutePresentation(); }
+        }
+
+        void PrepareRouteCamera()
+        {
+            if (Paused) return;
+            if (CameraRig) CameraRig.bossDuelFraming = routeBoss != null && routeBoss.IsAlive &&
+                HasStarted && !BossEntryTransitionActive && !BossHallSurveyActive && !BossClassLessonActive &&
+                Section == ClockyardSection.Chapel && encounter != null && encounter.IsCombatActive(routeBoss);
+            int requested = 0;
+            bool available = HasStarted && linkedMap != null && Rules != null && !Rules.Dead && !Rules.Won &&
+                OnboardingAbilitiesUnlocked && Section != ClockyardSection.EntranceBattle &&
+                !StoryIntroActive && !TutorialCameraActive && !TutorialTransitionActive && !BossEntryTransitionActive;
+            Vector3 p = PlayerPosition;
+            // The L-turn has finished here: keep the ordinary 3.2 m rear rig facing down
+            // the +X stair/doorway, including its non-camera entrance handoff.
+            bossApproachRear = HasStarted && linkedMap && Rules != null && !Rules.Dead && !Rules.Won &&
+                OnboardingAbilitiesUnlocked && Section == ClockyardSection.LampCloister &&
+                !StoryIntroActive && !TutorialCameraActive && !TutorialTransitionActive &&
+                p.x >= 34.1f && p.x <= 51.5f && p.z >= 51.3f && p.z <= 55.5f;
+            if (available)
+            {
+                // Hysteresis prevents strafe/edge contact from repeatedly switching the camera.
+                float margin = routeCameraMode == 1 || routeCameraMode == 2 ? .35f : 0;
+                bool inE = p.x >= 5.2f - margin && p.x < 27.9f + margin &&
+                    p.z >= 45.0f - margin && p.z <= 49.8f + margin;
+                if (inE)
+                {
+                    if (!stairEstablishSeen)
+                    {
+                        stairEstablishSeen = true;
+                        // A later checkpoint/entry from the arena must not replay an old entrance shot.
+                        stairEstablishAt = Clock.AudioElapsed - (p.x > 9.5f ? 2.4 : 0);
+                    }
+                    requested = StairEstablishElapsed < 2.4 ? 1 : 2;
+                }
+                // The descending Boss approach uses the ordinary rear rig and live orbit input.
+            }
+            if (requested != 0 && !routeCameraOwned)
+            {
+                routeSavedYaw = cameraYaw; routeSavedPitch = cameraPitch;
+                routeCameraOwned = true;
+            }
+            else if (requested == 0 && routeCameraOwned)
+            {
+                routeCameraOwned = false;
+                // Retain the heading used to leave E; restoring the pre-E yaw caused a side view.
+                SetCameraAngles(cameraYaw, cameraPitch, true);
+                ignoreMouseDeltaFrames = 2;
+            }
+            bool enteringRearView = requested == 2 && routeCameraMode != 2;
+            routeCameraMode = requested;
+            if (routeCameraOwned && (routeCameraMode == 1 || enteringRearView))
+            {
+                // Input has one stable axis even while the establishing shot is looking diagonally.
+                cameraYaw = cameraYawTarget = 90;
+                cameraPitch = cameraPitchTarget = Mathf.Clamp(Mathf.Atan2(CameraRig.height-CameraRig.lookHeight,Mathf.Max(.1f,CameraRig.distance+CameraRig.lookAhead))*Mathf.Rad2Deg,10,30);
+                cameraYawVelocity = cameraPitchVelocity = 0;
+                CameraRig.SetOrbitAngles(cameraYaw, cameraPitch);
+            }
+            if (bossApproachRear)
+            {
+                cameraYawTarget = 90; cameraPitchTarget = 18;
+                if (BossEntryTransitionActive) UpdateLookAngles();
+            }
+        }
+
+        void UpdateRouteCameraPose()
+        {
+            if (!CameraRig) return;
+            CameraRig.phaseShotWeight = CameraRig.airShotWeight = CameraRig.majorTellWeight = 0;
+            if (CameraRig.bossDuelFraming && routeBoss != null && routeBoss.IsAlive && !routeBoss.Telegraphing &&
+                !ParkourMode && !Rules.Dead && !Rules.Won && !PlayerLaunchActive && beatHitTarget != routeBoss &&
+                bossCadence.TryGetValue(routeBoss, out var cadence) && Clock != null)
+            {
+                float ageBeats = (float)((Clock.AudioElapsed - cadence.PhaseCueAt) / musicTrack.Interval(Clock.CurrentBeat));
+                if (ageBeats > 0 && ageBeats < 1.75f)
+                {
+                    CameraRig.phaseShotWeight = Mathf.SmoothStep(0,1,ageBeats/.75f) *
+                                                Mathf.SmoothStep(0,1,(1.75f-ageBeats)/.75f);
+                    CameraRig.phaseShotFocus = Vector3.Lerp(PlayerPosition + Vector3.up,
+                        routeBoss.Root.position + Vector3.up*(routeBoss.Body.height*.78f), .70f);
+                }
+            }
+            if(CameraRig.bossDuelFraming && airOwner!=null)
+            {
+                float age=Clock.CurrentBeat+(float)Clock.Phase-liftBeat;
+                CameraRig.airShotWeight=Mathf.SmoothStep(0,1,age+1f);
+                CameraRig.airLandingFocus=airEnd+Vector3.up*.85f;
+            }
+            if(CameraRig.bossDuelFraming && routeBoss!=null && !Rules.Dead && !Rules.Won)
+            {
+                var b=routeBoss;
+                bool slam=b.Slam.Active && !b.Slam.ImpactConsumed;
+                if(slam || b.BossRushPhase==1 || airOwner==b)
+                {
+                    CameraRig.majorTellWeight=b.BossRushPhase==1?.65f:1;
+                    // Leave headroom for the apex before the native jump leaves the floor.
+                    Vector3 top=b.Root.position+Vector3.up*b.Body.height*(slam?1.7f:1.1f);
+                    var rig=b.PuppetMotion.modelAnimator;
+                    if(rig && rig.isHuman)
+                    {
+                        var head=rig.GetBoneTransform(HumanBodyBones.Head);
+                        var left=rig.GetBoneTransform(HumanBodyBones.LeftHand);
+                        var right=rig.GetBoneTransform(HumanBodyBones.RightHand);
+                        if(head && left && right)
+                            top.y=Mathf.Max(top.y,Mathf.Max(head.position.y,Mathf.Max(left.position.y,right.position.y))+.5f);
+                    }
+                    CameraRig.majorTellTop=top;
+                }
+            }
+            CameraRig.SetRoutePresentation(routeCameraMode, PlayerPosition, cameraYaw, cameraPitch, Mathf.Clamp01((float)(StairEstablishElapsed/2.4)));
+        }
+    }
+}

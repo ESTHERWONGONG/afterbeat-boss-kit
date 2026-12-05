@@ -1,0 +1,290 @@
+using System;
+using UnityEngine;
+using UnityEngine.Animations;
+using UnityEngine.Playables;
+
+namespace MidnightMusicRoom
+{
+    /// <summary>Plays the supplied Rodin clips on each puppet's own Humanoid avatar.</summary>
+    public sealed class PuppetTroupeMotionDriver : MonoBehaviour
+    {
+        public string role;
+        public Animator modelAnimator;
+        public AnimationClip idleClip, walkingClip, attackClip, hitClip, deathClip;
+        public AnimationClip heavyHitClip;
+        public AnimationClip lightAttackClip, chargedAttackClip;
+        public AnimationClip rushClip;
+        public bool NativeRushReady => rushClip != null && rushClip.isHumanMotion;
+        int rushMode; float rushTime;
+        bool duelWalking,duelBackward,duelLongStride;
+        bool defensiveGuard; float defensiveGuardPhase;
+        public void SetDuelLocomotion(bool walking,bool backward)=>SetDuelLocomotion(walking,backward,false);
+        internal void SetDuelLocomotion(bool walking,bool backward,bool longStride)
+        { duelWalking=walking;duelBackward=backward;duelLongStride=longStride; }
+        // Presentation only. The combat controller owns guard eligibility, expiry and contact.
+        public void SetDefensiveGuard(bool active,float phase)
+        { defensiveGuard=active;defensiveGuardPhase=Mathf.Clamp01(phase); }
+        public void SetRushMotion(int mode, float elapsed) { rushMode=mode; rushTime=elapsed; }
+        public float lightContactTime=.4333333f, lightEndTime=.9333333f;
+        public float chargedContactTime=.4666667f, chargedEndTime=.9f;
+        public int SelectedStrikeSlot {get;private set;}=2;
+        public float SelectedContactTime=>SelectedStrikeSlot==6?lightContactTime:SelectedStrikeSlot==7?chargedContactTime:attackContactTime;
+        public float SelectedEndTime=>SelectedStrikeSlot==6?lightEndTime:SelectedStrikeSlot==7?chargedEndTime:attackEndTime;
+        public bool SelectedSlam {get;private set;}
+        public void SelectStrike(bool heavy,bool slam)
+        {
+            SelectedSlam=slam;
+            SelectedStrikeSlot=slam?2:!heavy&&lightAttackClip!=null?6:heavy&&chargedAttackClip!=null?7:2;
+        }
+        [Min(.25f)] public float heavyHitSpeed=1;
+        public bool bossJumpAttack;
+        public float LightHitDuration {get;set;}=.24f;
+        float lightBreakAt=-100, lightBreakUntil=-100;
+        public float LightBreakProgress {get;private set;}=-1;
+        public void BeginLightChargeRecovery(float contactAt,float until)
+        { lightBreakAt=contactAt;lightBreakUntil=until;LightBreakProgress=0; }
+        public void ClearLightChargeRecovery()
+        { lightBreakAt=lightBreakUntil=-100;LightBreakProgress=-1; }
+        // Preserve the existing 1.8x impulse, then traverse the native recovery tail continuously.
+        internal static float LightBreakSource(float rawAge,float effectiveAge,float duration,float clipLength)
+        {
+            float join=Mathf.Min(.18f,duration*.4f);
+            if(rawAge<=join)return Mathf.Clamp(effectiveAge*1.8f,0,clipLength);
+            float span=Mathf.Max(.001f,duration-join),u=Mathf.Clamp01((rawAge-join)/span);
+            float from=Mathf.Clamp((join+effectiveAge-rawAge)*1.8f,0,clipLength);
+            float distance=clipLength-from;
+            float tangent=Mathf.Min(1.8f*span,3*distance);
+            float smooth=u*u*(3-2*u);
+            return Mathf.Clamp(from+distance*smooth+tangent*u*(1-u)*(1-u),from,clipLength);
+        }
+        public float HeavyHitDuration=>heavyHitClip!=null?heavyHitClip.length/Mathf.Max(.25f,heavyHitSpeed):.56f;
+        public AnimationCurve[] groundingCurves;
+        [Tooltip("Optional in-place backward step. When empty, the puppet's own Rodin walk is sampled in reverse.")]
+        public AnimationClip recoilStepClip;
+        public float modelHeight = 1.65f;
+        public float bodyRadius = .26f;
+        public float attackContactTime = .4333333f;
+        public float attackEndTime = .9333333f;
+        public string State { get; private set; } = "Idle";
+        public float SourceTime { get; private set; }
+        public float RecoilStepWeight { get; private set; }
+        public float RecoilStepSourceTime { get; private set; }
+        public int Samples { get; private set; }
+        public bool IsReady => graph.IsValid();
+        public float HeadHeight => modelHeight + .15f;
+
+        readonly AnimationClipPlayable[] motions = new AnimationClipPlayable[9];
+        readonly float[] weights = new float[9];
+        PlayableGraph graph;
+        AnimationMixerPlayable mixer;
+        AnimationLayerMixerPlayable layers;
+        AnimationClipPlayable recoilStep;
+        AvatarMask recoilLegMask;
+        Renderer[] renderers;
+        Vector3 lastWorldPosition;
+        float walkPhase;
+        bool positionKnown;
+
+        void OnEnable() { if (Application.IsPlaying(gameObject)) Initialize(); }
+        void OnDisable() { DisposeGraph(); }
+        void OnDestroy() { DisposeGraph(); }
+        void DisposeGraph()
+        {
+            if (graph.IsValid()) graph.Destroy();
+            if (recoilLegMask != null)
+            {
+                if (Application.isPlaying) Destroy(recoilLegMask);
+                else DestroyImmediate(recoilLegMask);
+                recoilLegMask = null;
+            }
+            RecoilStepWeight = RecoilStepSourceTime = 0;
+        }
+
+        public void Initialize()
+        {
+            if (graph.IsValid()) return;
+            if (modelAnimator == null || modelAnimator.avatar == null || !modelAnimator.avatar.isValid ||
+                !modelAnimator.avatar.isHuman || idleClip == null || walkingClip == null ||
+                attackClip == null || hitClip == null || deathClip == null)
+                throw new InvalidOperationException("Puppet troupe requires a valid avatar and all five Rodin clips.");
+            renderers = GetComponentsInChildren<Renderer>(true);
+            modelAnimator.runtimeAnimatorController = null;
+            modelAnimator.applyRootMotion = false;
+            modelAnimator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            modelAnimator.enabled = true;
+            foreach (var skin in GetComponentsInChildren<SkinnedMeshRenderer>(true)) skin.updateWhenOffscreen = true;
+            graph = PlayableGraph.Create("Rodin_PuppetTroupe_" + role);
+            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            mixer = AnimationMixerPlayable.Create(graph, 9);
+            var clips = new[] { idleClip, walkingClip, attackClip, hitClip, deathClip, heavyHitClip!=null?heavyHitClip:hitClip, lightAttackClip!=null?lightAttackClip:attackClip, chargedAttackClip!=null?chargedAttackClip:attackClip, rushClip!=null?rushClip:walkingClip };
+            for (int i = 0; i < clips.Length; i++)
+            {
+                motions[i] = AnimationClipPlayable.Create(graph, clips[i]);
+                motions[i].SetSpeed(0);
+                motions[i].SetApplyFootIK(false);
+                motions[i].SetApplyPlayableIK(false);
+                graph.Connect(motions[i], 0, mixer, i);
+                weights[i] = i == 0 ? 1 : 0;
+                mixer.SetInputWeight(i, weights[i]);
+            }
+            layers = AnimationLayerMixerPlayable.Create(graph, 2);
+            graph.Connect(mixer, 0, layers, 0);
+            layers.SetInputWeight(0, 1);
+            recoilStep = AnimationClipPlayable.Create(graph, recoilStepClip != null ? recoilStepClip : walkingClip);
+            recoilStep.SetSpeed(0);
+            recoilStep.SetApplyFootIK(false);
+            recoilStep.SetApplyPlayableIK(false);
+            graph.Connect(recoilStep, 0, layers, 1);
+            recoilLegMask = new AvatarMask { name = "PuppetRecoilLegs", hideFlags = HideFlags.DontSave };
+            for (int i = 0; i < (int)AvatarMaskBodyPart.LastBodyPart; i++)
+                recoilLegMask.SetHumanoidBodyPartActive((AvatarMaskBodyPart)i, false);
+            recoilLegMask.SetHumanoidBodyPartActive(AvatarMaskBodyPart.LeftLeg, true);
+            recoilLegMask.SetHumanoidBodyPartActive(AvatarMaskBodyPart.RightLeg, true);
+            layers.SetLayerMaskFromAvatarMask(1, recoilLegMask);
+            layers.SetInputWeight(1, 0);
+            var output = AnimationPlayableOutput.Create(graph, "RodinMotion", modelAnimator);
+            output.SetSourcePlayable(layers);
+            graph.Play();
+            positionKnown = false;
+            Evaluate(0, 0, 0, true);
+        }
+
+        public void ResetMotion()
+        {
+            gameObject.SetActive(true);
+            Initialize();
+            foreach (var r in renderers) r.enabled = true;
+            walkPhase = 0; positionKnown = false;SelectStrike(false,false);rushMode=0;rushTime=0;duelWalking=duelBackward=false;ClearLightChargeRecovery();
+            SetDefensiveGuard(false,0);
+            SetRecoilStep(0, 0, 0, 0);
+            Evaluate(0, 0, 0, true);
+        }
+
+        public void SamplePreset(int preset, float sourceTime)
+        {
+            Initialize();
+            Evaluate(Mathf.Clamp(preset, 0, 8), sourceTime, 0, true);
+        }
+
+        public void TickMotion(float now, float deltaTime, double beatPosition, bool stepping,
+            float stepPhase, int halfCycle, bool telegraphing, float telegraphPhase,
+            float swingAt, float hurtAt, float defeatedAt, bool alive, float recoilTravel = 0,
+            float recoilTargetDistance = 0, float recoilBackwardWeight = 1, bool heavyReaction=false, float deathDelay=0, float bossSourceTime=-1, float rawHurtAt=-100)
+        {
+            Initialize();
+            Vector3 world = transform.position;
+            Vector3 travel = positionKnown ? world - lastWorldPosition : Vector3.zero;
+            travel.y = 0;
+            lastWorldPosition = world; positionKnown = true;
+            if (travel.magnitude > .3f) travel = Vector3.zero; // Spawns and teleports are not walking.
+            float strideMetres=duelWalking && duelLongStride?2.5f:.9f;
+            walkPhase = Mathf.Repeat(walkPhase + travel.magnitude / strideMetres*(duelWalking&&duelBackward?-1:1), 1);
+            bool lightBreakOwned=lightBreakAt>-50&&alive&&!heavyReaction&&!telegraphing&&
+                rawHurtAt==lightBreakAt&&swingAt<lightBreakAt&&now>=lightBreakAt;
+            bool chargeRecovery=lightBreakOwned&&now<lightBreakUntil;
+            if(lightBreakOwned&&!chargeRecovery)motions[3].SetTime(hitClip.length);
+            if(!chargeRecovery)ClearLightChargeRecovery();
+            else LightBreakProgress=Mathf.Clamp01((now-lightBreakAt)/(lightBreakUntil-lightBreakAt));
+            int slot = 0;
+            float time = CrossGuardMotionClock.SourceTime(beatPosition, idleClip.length, 16);
+            State = "Idle";
+            bool delayedHeavyDeath=!alive&&heavyReaction&&now-defeatedAt>=0&&now-defeatedAt<deathDelay;
+            if (!alive && defeatedAt > -50 && !delayedHeavyDeath)
+            {
+                slot = 4; time = Mathf.Clamp(now - defeatedAt - deathDelay, 0, deathClip.length - .001f); State = "Death";
+                bool visible = now - defeatedAt - deathDelay < deathClip.length + .5f;
+                foreach (var r in renderers) r.enabled = visible;
+            }
+            else if ((heavyHitClip!=null&&heavyReaction&&now-hurtAt>=0&&now-hurtAt<HeavyHitDuration)||delayedHeavyDeath)
+            {
+                slot=5;time=Mathf.Min(Mathf.Max(0,now-hurtAt)*heavyHitSpeed,(heavyHitClip!=null?heavyHitClip:hitClip).length);State="ReceivingUppercut";
+            }
+            else if (chargeRecovery)
+            {
+                slot=3;time=LightBreakSource(now-lightBreakAt,now-hurtAt,lightBreakUntil-lightBreakAt,hitClip.length);State="ChargeBreakRecovery";
+            }
+            else if (hurtAt > swingAt && now - hurtAt < LightHitDuration)
+            {
+                slot = 3; time = Mathf.Min((now - hurtAt) * (LightHitDuration<.12f?2.1f:1.8f), hitClip.length - .001f); State = "Hit";
+            }
+            else if (rushMode != 0 && NativeRushReady)
+            {
+                slot=8;
+                time=rushMode==1 ? rushClip.length*(rushTime>0?.22f:.06f) : Mathf.Repeat(rushTime*(rushMode==2?1.55f:1.05f),rushClip.length);
+                State=rushMode==1?"RushAnticipation":rushMode==2?"NativeRush":"NativeChase";
+            }
+            else if (SelectedSlam&&bossSourceTime>=0)
+            {
+                slot=2;time=Mathf.Clamp(bossSourceTime,0,attackClip.length);State="BossJumpAttack";
+            }
+            else if (!SelectedSlam&&telegraphing)
+            {
+                slot = SelectedStrikeSlot;
+                // Hold a clear loaded pose through the first half of a two-beat charge, then accelerate to contact.
+                float phase=Mathf.Clamp01(telegraphPhase);
+                time = phase * SelectedContactTime; State = "Windup";
+            }
+            else if (!SelectedSlam&&now - swingAt >= 0 && now - swingAt < SelectedEndTime - SelectedContactTime)
+            {
+                slot = SelectedStrikeSlot; time = Mathf.Min(SelectedContactTime + now - swingAt, SelectedEndTime); State = "Attack";
+            }
+            else if (duelWalking || stepping || travel.sqrMagnitude > .000002f)
+            {
+                slot = 1;
+                float phase = stepping ? Mathf.Repeat((halfCycle & 1) * .5f + Mathf.Clamp01(stepPhase) * .5f, 1) : walkPhase;
+                time = phase * walkingClip.length; State = duelWalking?(duelBackward?"DuelRetreat":"DuelReposition"):"Walk";
+            }
+            else if (defensiveGuard && alive && lightAttackClip!=null)
+            {
+                // Reuse only the existing Boxing preparation, before its attacking extension.
+                // Every native action/reaction and walking branch above keeps its priority.
+                slot=6;
+                time=Mathf.Min(Mathf.Lerp(.02f,.18f,Mathf.SmoothStep(0,1,defensiveGuardPhase)),
+                    Mathf.Max(0,lightAttackClip.length-.001f));
+                State="DefensiveGuard";
+            }
+            SetRecoilStep(slot == 3 ? recoilTravel : 0, recoilTargetDistance, recoilBackwardWeight, now - hurtAt);
+            Evaluate(slot, time, deltaTime, false);
+        }
+
+        void SetRecoilStep(float travel, float targetDistance, float backwardWeight, float hitAge)
+        {
+            RecoilStepSourceTime = RecoilStepWeight = 0;
+            if (travel > 0 && targetDistance > 0 && backwardWeight > 0)
+            {
+                // Keep one recovery step for a long shove. Advance only through distance the body actually covered.
+                float phase = Mathf.Min(travel / Mathf.Max(.56f, targetDistance * 1.4f), .78f);
+                bool reversed = recoilStepClip == null;
+                float normalizedTime = reversed ? .90f - phase : .10f + phase;
+                RecoilStepSourceTime = normalizedTime * recoilStep.GetAnimationClip().length;
+                recoilStep.SetTime(RecoilStepSourceTime);
+                float plant = 1 - Mathf.SmoothStep(0, 1, Mathf.InverseLerp(.32f, .54f, hitAge));
+                RecoilStepWeight = Mathf.SmoothStep(0, 1, travel / .055f) * Mathf.Clamp01(backwardWeight) * plant;
+            }
+            layers.SetInputWeight(1, RecoilStepWeight);
+        }
+
+        void Evaluate(int slot, float time, float deltaTime, bool snap)
+        {
+            // A frozen source on the outgoing clip makes a short blend without fighting the game clock.
+            motions[slot].SetTime(Math.Max(0, time));
+            float blend = snap ? 1 : 1 - Mathf.Exp(-Mathf.Max(0, deltaTime) / (slot == 3 ? .035f : .075f));
+            float total = 0;
+            for (int i = 0; i < weights.Length; i++)
+            {
+                weights[i] = Mathf.Lerp(weights[i], i == slot ? 1 : 0, blend);
+                total += weights[i];
+            }
+            for (int i = 0; i < weights.Length; i++) mixer.SetInputWeight(i, weights[i] / Mathf.Max(.0001f, total));
+            modelAnimator.transform.localPosition = Vector3.zero;
+            graph.Evaluate(0);
+            float grounding = 0;
+            if (groundingCurves != null)
+                for (int i = 0; i < Mathf.Min(groundingCurves.Length, weights.Length); i++)
+                    if (groundingCurves[i] != null)
+                        grounding += weights[i] * groundingCurves[i].Evaluate((float)motions[i].GetTime());
+            modelAnimator.transform.localPosition = Vector3.up * grounding;
+            SourceTime = time; Samples++;
+        }
+    }
+}

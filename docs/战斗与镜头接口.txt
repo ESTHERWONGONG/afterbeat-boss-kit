@@ -1,0 +1,27 @@
+代码入口
+可移植源码/AfterbeatBoss.cs.txt 是新工程入口。Choreography 包含从课堂工程抽出的连段与大招选择，Techniques 管理冲锋、空中换位、三圈暗器和砸地。与关卡、玩家、输入及相机的连接已经改为场景字段和事件。也可直接在导入后的 Runtime 文件夹打开 .cs。
+
+原版源码/Runtime 中的 FreeRhythmCombatController.BossCadence、BossChoreography、BossDefense、BossAir、BossRush 是课堂版原文件。砸地判定在 FreeRhythmCombatController 的 TickBossSlamAttacks，演出在 BossGroundImpactPresentation，取景在 RouteCamera 和 RearFollowCameraRig。原版逐骨架架防、冲锋后续派生、玩家输入宽限、专属进场和胜利导演仍可在这些参考文件中查阅。原版参考文件依赖课堂场景，相应的 .cs.txt 供查阅。可导入版的作者镜头覆盖战斗蓄力、砸地、空中落点和半血转场；课堂大厅入场与胜利镜头在参考区。
+
+战斗参数
+• 默认节拍 100 BPM。砸地由 2 拍蓄力和 3 拍收招组成。默认起手距离 3 米，伤害圈半径 2.4 米。红圈、冲击和扣血共用一次时间轴。碎石、震屏、落地声在扑空时也会播放。
+• 拳路根据距离、退后、绕侧、闪避和上一轮交手选取。正面连续 3 下普通轻击是架防起点，第 3 下正常结算。举臂 0.12 秒后可挡后续普通轻击，反击至少提前 1 拍预告。侧面和可用落点会影响换位，低跳约 2 米，间隔至少 8 拍。
+• 高跳换位预先检查系列弧线与侧边落点。空中第 1 拍锁定三个各自独立的金圈，第 2 拍放出飞刃，第 3 拍判定，最多一次伤害，第 4 拍落地。Boss 自身的小红圈标记其落脚位置。三枚暗器分批落地只是同一次区域伤害的视觉表现。
+• 冲锋第 1 拍锁向，预警箭头沿实际方向，分段扫掠检测命中，侧闪可令它冲过头。半血段在已得反击窗口和当前连段结束后转场。
+• 镜头是对目标工程当前构图的叠加。砸地蓄力为头手留空间，空中移动时兼顾玩家和最终落点，半血转场短暂放宽视野。沿用原落地反馈的距离衰减，最多平移 0.028 米，角度参数 0.58 度，持续 0.30 秒。URP 局部运动模糊脉冲为 0.21 秒。
+
+接新工程
+boss.BindTarget(playerRoot, activeCamera)
+    运行时创建角色后可重绑目标与相机。手动绑定相机时另设相机的 AfterbeatBossCamera.boss。
+boss.automatic = false; boss.TryStart(Technique.Slam)
+    给自己的 AI 发起招式，返回值表示是否已成功起手。接受 Light、Heavy、Rush、Slam、Volley。保留距离、冷却、可见性、反击保护和落点约束。单独测试其他招式时可调用 ResetEncounter 重置血量和战斗状态。
+boss.ReceivePlayerHit(attackerWorldPosition, baseDamage, ordinaryLight, onBeat, perfect, fourthHeavy)
+    每次真实命中只调用一次。返回 Damaged、Guarded、PoiseBroken、Defeated 或 Ignored。baseDamage 可以含武器自身和精准节拍奖励，同目标反击的一次性 +2 由 Boss 支付。普通轻击才将 ordinaryLight 设为 true。血条监听 onBossHealthChanged。
+IAfterbeatBossTarget.ResolveBossHit(...)
+    实现者管理玩家血量和无敌帧，只在 Hit 分支扣血。轻击与冲锋可以格挡，砸地、重击、飞刃可用闪避处理。格挡或完美格挡打开 3 拍反击窗口，同一 Boss 的踩拍命中只领一次 +2。设置了接口后，On Player Damaged 后备事件不再触发。
+boss.SongSeconds = () => 你的战斗曲播放秒数
+    可选。Bpm 填歌曲固定速度，时钟使用单调递增的秒数。暂停时同步 boss.Paused，重开或回跳歌曲时调用 ResetEncounter。没有音乐时自动使用游戏时间。
+boss.Cue += 你的演出回调
+    SlamTell / SlamImpact / SlamRecovered，RushTell / RushLocked / RushStart / RushOvershoot / RushWallBrake，VolleyTell / VolleyMarked / VolleyReleased / VolleyImpact / VolleyLand，GuardRaised / GuardContact / RiposteTell，PoiseBroken / PhaseTwo / Defeated。玩家反馈如 Light_PerfectParry、Rush_Blocked、Slam_Hit 按招式和结果组成。可用它们驱动项目专属 Timeline、镜头、音效和动作。
+
+新 Boss 比原版高很多时，先调整 CharacterController，再校准手脚的接触帧。用自己的相机和目标骨架完成这一轮美术调整所需的时间取决于已有资产。

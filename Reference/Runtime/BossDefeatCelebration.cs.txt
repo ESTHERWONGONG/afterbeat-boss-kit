@@ -1,0 +1,87 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace MidnightMusicRoom
+{
+    /// <summary>One pooled, pause-aware victory firework. No combat, camera or music ownership.</summary>
+    [DisallowMultipleComponent]
+    public sealed class BossDefeatCelebration : MonoBehaviour
+    {
+        const int Count=4;
+        readonly ParticleSystem[] bursts=new ParticleSystem[Count];
+        readonly float[] delays={.12f,.62f,1.12f,1.62f};
+        readonly bool[] fired=new bool[Count];
+        GameObject root;
+        bool initialized;
+        public bool Active {get;private set;}
+        public float Age {get;private set;}
+        public int TriggerCount {get;private set;}
+        public int BurstCount {get;private set;}
+        public int LiveParticles {get {int n=0;foreach(var p in bursts)if(p)n+=p.particleCount;return n;}}
+
+        void Awake(){Initialize();}
+        void Initialize()
+        {
+            if(initialized)return;
+            var material=Resources.Load<Material>("BossCelebration/GoldSpark");
+            if(!material){Debug.LogError("Boss celebration requires its GoldSpark material.",this);return;}
+            root=new GameObject("BossVictory_GoldFireworks");
+            for(int i=0;i<Count;i++)
+            {
+                var go=new GameObject("GoldBloom_"+i);go.transform.SetParent(root.transform,false);
+                var p=bursts[i]=go.AddComponent<ParticleSystem>();p.Stop(true,ParticleSystemStopBehavior.StopEmittingAndClear);
+                p.useAutoRandomSeed=false;p.randomSeed=(uint)(7919+i*137);
+                var main=p.main;main.loop=false;main.playOnAwake=false;main.duration=3;
+                main.startLifetime=new ParticleSystem.MinMaxCurve(1.45f,2.4f);
+                main.startSpeed=new ParticleSystem.MinMaxCurve(1.5f,2.6f);
+                main.startSize=new ParticleSystem.MinMaxCurve(.035f,.065f);
+                // Particle vertex colours are packed to bytes; HDR belongs on the material, never here.
+                main.startColor=new ParticleSystem.MinMaxGradient(new Color(1,.68f,.20f),new Color(1,.91f,.62f));
+                main.gravityModifier=.28f;main.simulationSpace=ParticleSystemSimulationSpace.World;
+                main.maxParticles=140;main.cullingMode=ParticleSystemCullingMode.AlwaysSimulate;
+                var emission=p.emission;emission.enabled=false;
+                var shape=p.shape;shape.enabled=true;shape.shapeType=ParticleSystemShapeType.Sphere;shape.radius=.08f;
+                var colors=p.colorOverLifetime;colors.enabled=true;
+                var gradient=new Gradient();gradient.SetKeys(new[]{new GradientColorKey(Color.white,0),new GradientColorKey(new Color(1,.7f,.25f),.6f),new GradientColorKey(new Color(1,.36f,.08f),1)},new[]{new GradientAlphaKey(0,0),new GradientAlphaKey(1,.05f),new GradientAlphaKey(.8f,.45f),new GradientAlphaKey(0,1)});colors.color=gradient;
+                var size=p.sizeOverLifetime;size.enabled=true;size.size=new ParticleSystem.MinMaxCurve(1,AnimationCurve.Linear(0,1,1,.15f));
+                var trails=p.trails;trails.enabled=true;trails.ratio=.56f;trails.lifetime=.11f;trails.minVertexDistance=.025f;
+                trails.worldSpace=true;trails.dieWithParticles=true;trails.sizeAffectsWidth=true;trails.widthOverTrail=new ParticleSystem.MinMaxCurve(.18f);
+                var r=p.GetComponent<ParticleSystemRenderer>();r.sharedMaterial=r.trailMaterial=material;
+                r.renderMode=ParticleSystemRenderMode.Billboard;r.shadowCastingMode=ShadowCastingMode.Off;r.receiveShadows=false;
+                r.lightProbeUsage=LightProbeUsage.Off;r.reflectionProbeUsage=ReflectionProbeUsage.Off;
+            }
+            initialized=true;root.SetActive(false);
+        }
+
+        public void Trigger(Vector3 ground,Camera camera)
+        {
+            Initialize();if(!initialized||Active)return;
+            ResetPresentation();Active=true;TriggerCount++;Age=0;root.SetActive(true);
+            Vector3 right=camera?Vector3.ProjectOnPlane(camera.transform.right,Vector3.up).normalized:Vector3.forward;
+            // Blooms sit above the dying actor and inside the hall; the altar remains visible between them.
+            float[] spread={0,-1.35f,1.35f,0};float[] heights={2.0f,2.7f,2.9f,3.3f};
+            for(int i=0;i<Count;i++)bursts[i].transform.position=ground+right*spread[i]+Vector3.up*heights[i];
+        }
+
+        public void Tick(float delta,bool paused)
+        {
+            if(!Active||paused||delta<=0)return;
+            float dt=Mathf.Min(delta,.1f);Age+=dt;
+            for(int i=0;i<Count;i++)
+            {
+                if(!fired[i]&&Age>=delays[i]){fired[i]=true;BurstCount++;bursts[i].Emit(i==3?128:96);}
+                if(fired[i])bursts[i].Simulate(dt,false,false,false);
+            }
+            if(Age>=4.4f){Active=false;root.SetActive(false);}
+        }
+
+        public void ResetPresentation()
+        {
+            Active=false;Age=0;BurstCount=0;
+            for(int i=0;i<Count;i++){fired[i]=false;if(bursts[i])bursts[i].Stop(true,ParticleSystemStopBehavior.StopEmittingAndClear);}
+            if(root)root.SetActive(false);
+        }
+        void OnDisable(){ResetPresentation();}
+        void OnDestroy(){if(root)Destroy(root);}
+    }
+}

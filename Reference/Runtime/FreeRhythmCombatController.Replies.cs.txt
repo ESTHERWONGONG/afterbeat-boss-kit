@@ -1,0 +1,566 @@
+using System;
+using MidnightMusicRoom.Core;
+using UnityEngine;
+
+namespace MidnightMusicRoom
+{
+    public sealed partial class FreeRhythmCombatController
+    {
+        FreeEnemy beatHitTarget, echoEnemy;
+        FreeEnemy pendingEchoEnemy;
+        double pendingEchoAt=-100;
+        int beatHitBeat = -1, chainHits, echoedPatterns, echoStart = -1, echoCues, guardBeat = -1, guardAttempt = -1;
+        long lastValidatedLink;
+        bool beatHitCommitted, echoAnswerAnnounced;
+        double echoSpacing, beatHitResolveAt=-100, beatHitRecoveryUntil=-100;
+        Vector3 beatHitApproachDirection;float beatHitApproachRemaining,beatHitApproachPlanned,beatHitApproachConsumed;
+        double beatHitApproachStart,beatHitApproachDuration;bool beatHitAfterHeavy;
+        double beatHitPreparationAt=-100;bool beatHitPrepared,beatHitFailed,beatHitBodyPresented;
+        bool beatHitBaseResolved,beatHitBaseHit,beatHitBaseKilled;
+        public double LastBeatHitBaseSongTime {get;private set;}=-1;
+        public double LastBeatHitBonusSongTime {get;private set;}=-1;
+        public int LastBeatHitBaseDamage {get;private set;}
+        public int LastBeatHitBonusDamage {get;private set;}
+        // Completing a combo authorizes its ordinary base strike, not the optional energy bonus.
+        public bool BeatHitMovementOwned => beatHitCommitted || (BeatHitPending && beatHitPrepared);
+        public bool BeatHitResponseLocked => beatHitCommitted || beatHitFailed;
+        public bool BeatHitInputFailed => BeatHitPending && beatHitFailed;
+        public bool BeatHitContactPresented => BeatHitPending && beatHitBodyPresented;
+        public double BeatHitPreparationSongTime => beatHitPreparationAt;
+        Vector3 beatHitHeavyContactPosition,beatHitHeavyPushDirection,beatHitHeavyPlayerPosition;
+        float beatHitHeavyContactRange,beatHitHeavyPushBudget,beatHitHeavyHurtStamp,beatHitHeavyRecoveryBudget;
+        public float LastBeatHitHandSurfaceGap { get; private set; }=-1;
+        public float LastBeatHitRootDistance { get; private set; }=-1;
+        public Vector3 LastBeatHitKnuckle { get; private set; }
+        public int BeatHitTargetBeat => beatHitBeat;
+        public double BeatHitTargetSongTime => beatHitBeat>=0?SongAt(beatHitBeat):-1;
+        public double BeatHitScheduledContactTime => beatHitResolveAt;
+        AudioSource phraseVoice;
+        public int EchoStep { get; private set; }
+        public bool EchoActive => echoEnemy != null;
+        internal FreeEnemy BeatHitRecipient => beatHitTarget;
+        public bool BeatHitPending => beatHitTarget != null;
+        public bool EchoListening => EchoActive && !echoAnswerAnnounced;
+        public float BeatHitProgress => BeatHitPending ? ProgressTo(beatHitBeat) : 0;
+        internal FreeEnemy EchoOpponent => echoEnemy;
+        internal FreeEnemy LastParriedEnemy { get; private set; }
+        internal int EchoCueCount => echoCues;
+        internal int NextGuardBeat => IncomingGuardBeat();
+        internal bool AdvertisesGuard(FreeEnemy enemy) => enemy.IsAlive && !IsBossSlam(enemy) && !IsUnblockable(enemy) && (enemy.BossRushActive ? TryBossRushGuardTime(enemy,out _) : enemy.Telegraphing && enemy.ResolveBeat >= 0) && HasCombatLineTo(enemy);
+        public bool ParryPending => IncomingGuardBeat() >= 0;
+        public string DuelPrompt
+        {
+            get
+            {
+                if (EchoActive)
+                {
+                    if (EchoListening) return echoCues == 0 ? "Listen to the drum" : echoCues == 1 ? "Listen  ♪" : "Listen  ♪  ♪";
+                    return EchoStep == 0 ? "Echo  E · first note" : "Echo  E · second note";
+                }
+                return ParryPending ? "E  ·  Parry on the beat" : "";
+            }
+        }
+        public float DuelProgress
+        {
+            get
+            {
+                if (EchoActive)
+                {
+                    double target = EchoListening ? echoCues == 0 ? echoStart : echoCues == 1 ? echoStart + echoSpacing : echoStart + 3 : EchoAnswerBeat();
+                    return ProgressTo(target);
+                }
+                var incoming=IncomingGuardEnemy();
+                if(incoming==null)return 0;
+                if(incoming.BossRushActive && TryBossRushGuardTime(incoming,out double contact))
+                    return Mathf.Clamp01((float)(1-(contact-Clock.AudioElapsed)/musicTrack.Interval(Clock.CurrentBeat)));
+                return ProgressTo(incoming.ResolveBeat);
+            }
+        }
+
+        double SongAt(double beat)
+        {
+            int whole = (int)Math.Floor(beat);
+            return musicTrack.BeatTime(whole) + (beat - whole) * musicTrack.Interval(whole);
+        }
+
+        float ProgressTo(double beat)
+        {
+            double open = SongAt(beat - 1);
+            return Mathf.Clamp01((float)((Clock.AudioElapsed - open) / (SongAt(beat) - open)));
+        }
+
+        double EchoAnswerBeat() => echoStart + 3 + (EchoStep > 0 ? echoSpacing : 0);
+
+        int IncomingGuardBeat() => IncomingGuardEnemy()?.ResolveBeat ?? -1;
+
+        FreeEnemy IncomingGuardEnemy()
+        {
+            if(Clock==null || !CanAct())return null;
+            FreeEnemy selected=null;double earliest=double.PositiveInfinity;
+            foreach(var enemy in enemies)
+            {
+                if(!AdvertisesGuard(enemy))continue;
+                double when=enemy.BossRushActive && TryBossRushGuardTime(enemy,out double contact)?contact:SongAt(enemy.ResolveBeat);
+                if(when<earliest){earliest=when;selected=enemy;}
+            }
+            return selected;
+        }
+
+        void ReplySound(float pitch)
+        {
+            if (phraseVoice == null)
+            {
+                phraseVoice = gameObject.AddComponent<AudioSource>();
+                phraseVoice.playOnAwake = false;
+            }
+            phraseVoice.pitch = pitch;
+            phraseVoice.PlayOneShot(grooveGainSound, .42f);
+        }
+
+        void ClearAttackReply(bool keepBody = false)
+        {
+            if(!keepBody)fullBodyMotion?.CancelBeatHitBody();
+            Rules?.CloseBeatHitResponse(beatHitBeat);
+            beatHitBaseResolved=beatHitBaseHit=beatHitBaseKilled=false;
+            beatHitApproachRemaining=beatHitApproachPlanned=beatHitApproachConsumed=0;
+            beatHitPrepared=beatHitFailed=beatHitBodyPresented=false;beatHitPreparationAt=-100;
+            beatHitAfterHeavy=false;beatHitHeavyContactRange=beatHitHeavyPushBudget=0;
+            beatHitHeavyContactPosition=beatHitHeavyPushDirection=beatHitHeavyPlayerPosition=Vector3.zero;beatHitHeavyHurtStamp=-100;beatHitHeavyRecoveryBudget=0;
+            beatHitTarget = null;
+            beatHitBeat = -1;
+            beatHitCommitted = false;
+            chainHits = 0;
+        }
+
+        void ClearEcho()
+        {
+            pendingEchoEnemy=null;pendingEchoAt=-100;
+            echoEnemy = null;
+            echoStart = -1;
+            EchoStep = echoCues = 0;
+            echoAnswerAnnounced = false;
+        }
+
+        void ResetReplies()
+        {
+            ClearAttackReply();
+            ClearEcho();
+            LastParriedEnemy = null;
+            guardBeat = guardAttempt = -1;
+            echoedPatterns = 0;
+            lastValidatedLink = 0; beatHitResolveAt=beatHitRecoveryUntil=-100;
+            LastBeatHitBaseSongTime=LastBeatHitBonusSongTime=-1;
+            LastBeatHitBaseDamage=LastBeatHitBonusDamage=0;
+            fullBodyMotion?.CancelBeatHitBody();
+            if (phraseVoice != null) phraseVoice.Stop();
+        }
+
+        bool IsLinkedHeavyFinish(RhythmAttackPlan plan) => plan.Kind==RhythmAttackKind.Heavy &&
+            plan.Finisher && chainHits==2 && plan.Id==lastValidatedLink+1;
+
+        void RegisterComboHit(RhythmAttackPlan plan, FreeEnemy target)
+        {
+            // Teach the four light-hit charge before introducing the separate optional Beat Hit response.
+            if (UsesHeavyCharge && GuidedLessonsActive && GuidedLessonStage == 3) { chainHits = 0; lastValidatedLink = plan.Id; return; }
+            bool continued = plan.SequenceStep == chainHits + 1 && plan.Id == lastValidatedLink + 1;
+            chainHits = plan.SequenceStep == 1 && (referenceGroundCombat || plan.Kind == RhythmAttackKind.Light) ? 1 : continued ? chainHits + 1 : 0;
+            lastValidatedLink = plan.Id;
+            if (!plan.Finisher || chainHits != 3) return;
+            if (plan.Phrase == "OOO") ObserveTutorialCombo(target, plan);
+            chainHits = 0;
+            if (!target.IsAlive) return;
+            beatHitTarget = target;
+            beatHitBeat = plan.ContactBeat + 1;
+            beatHitAfterHeavy=plan.Kind==RhythmAttackKind.Heavy;
+            // Snapshot this real linked contact. Later motion cannot mint chase distance.
+            beatHitHeavyContactPosition=target.Root.position;
+            Vector3 contactOffset=Vector3.ProjectOnPlane(target.Root.position-PlayerPosition,Vector3.up);
+            beatHitHeavyContactRange=contactOffset.magnitude;
+            beatHitHeavyPushDirection=contactOffset.sqrMagnitude>.0001f?contactOffset.normalized:facing;
+            beatHitHeavyPushBudget=LastKnockbackDistance;
+            beatHitHeavyHurtStamp=target.HurtAt;
+            beatHitHeavyPlayerPosition=PlayerPosition;
+            // Martelo returns its own native root after contact. This bounded recovery is not enemy flight.
+            beatHitHeavyRecoveryBudget=beatHitAfterHeavy&&fullBodyMotion!=null?
+                Mathf.Min(.40f,(fullBodyMotion.HeavyKickPlanarPosition(fullBodyMotion.ActiveHeavyTimes.y)-
+                    fullBodyMotion.HeavyKickPlanarPosition(fullBodyMotion.ActiveHeavyTimes.z)).magnitude):0;
+            // Finish the native landing, then allow the longest legal CC approach
+            // (1.45m / 5.5m/s) and a visible arm preparation before the cue converges.
+            // Select the real playable beat now; never move the cue after confirmation.
+            const double preparationLead=.42;
+            while(SongAt(beatHitBeat)<plan.EndSongTime+preparationLead)beatHitBeat++;
+            beatHitResolveAt=SongAt(beatHitBeat);
+            beatHitPreparationAt=Math.Max(plan.EndSongTime,beatHitResolveAt-preparationLead);
+            beatHitPrepared=beatHitFailed=beatHitBodyPresented=false;
+            beatHitBaseResolved=beatHitBaseHit=beatHitBaseKilled=false;
+            LastBeatHitBaseSongTime=LastBeatHitBonusSongTime=-1;
+            LastBeatHitBaseDamage=LastBeatHitBonusDamage=0;
+            fullBodyMotion?.PrepareBeatHitBody(beatHitBeat,beatHitResolveAt,musicTrack.timingWindowSeconds);
+            beatHitCommitted = false;
+            Attacks.DiscardBuffered();
+            ReplySound(1.25f);
+            Feedback = "Follow the heartclock · O for a Beat Hit";
+            GameplayEvent?.Invoke("BeatHitReady");
+        }
+
+        bool replyPerfect;
+
+        bool ConfirmBeatHit(double now)
+        {
+            if (beatHitCommitted || beatHitFailed) return false;
+            double offset = now - SongAt(beatHitBeat);
+            if (Math.Abs(offset) > musicTrack.timingWindowSeconds)
+            {
+                // An early response loses the bonus, not the finishing animation.
+                // Keep its scheduled beat and ordinary base strike intact.
+                beatHitFailed=true;
+                Feedback = "";
+                Rules.BreakCombo(); GameplayEvent?.Invoke("BeatHitMiss");
+                if(now>=SongAt(beatHitBeat))FinishBeatHitWithoutBonus(now);
+                return false;
+            }
+            replyPerfect = Math.Abs(offset) <= Rules.PerfectWindow;
+            beatHitCommitted = true;
+            // Repositioning and native extension occur during the visible anticipation.
+            // Confirmation adds energy at actual contact, never a fresh post-cue chase.
+            PrepareBeatHitApproach(now);
+            ApplyBeatHitApproach(0);
+            double remainingTravel=beatHitApproachRemaining/(beatHitAfterHeavy?5.5:3.5);
+            // Late input is evaluated now, never backdated to an earlier music beat.
+            beatHitResolveAt=Math.Max(SongAt(beatHitBeat),now+remainingTravel);
+            fullBodyMotion?.ConfirmBeatHitBody(beatHitBeat,now,beatHitResolveAt);
+            combatHurtVoices?.NotifyAcceptedBeatHit(beatHitBeat,now);
+            if(now>=beatHitResolveAt)ResolveBeatHit();
+            return true;
+        }
+
+        void PrepareBeatHitApproach(double now)
+        {
+            if(beatHitPrepared||!BeatHitPending||now<beatHitPreparationAt||ActiveAttack!=null||
+                IsDodging||PlayerLaunchActive||PlayerReceivingActive)return;
+            beatHitPrepared=true;
+            Vector3 toTarget=beatHitTarget.Root.position-PlayerPosition;toTarget.y=0;
+            Face(toTarget,true);beatHitApproachDirection=facing;
+            float limit=.35f;
+            if(beatHitTarget.IsAlive)
+            {
+                float travel=Mathf.Clamp(beatHitTarget.RecoilTravel,0,beatHitHeavyPushBudget);
+                Vector3 expected=beatHitHeavyContactPosition+beatHitHeavyPushDirection*travel;
+                float unexplainedTravel=Vector3.ProjectOnPlane(beatHitTarget.Root.position-expected,Vector3.up).magnitude;
+                if(beatHitAfterHeavy)
+                    limit=HeavyReplyApproachLimit(beatHitHeavyContactRange,beatHitHeavyPushBudget,travel,
+                        toTarget.magnitude,unexplainedTravel,Mathf.Abs(beatHitTarget.HurtAt-beatHitHeavyHurtStamp),
+                        Mathf.Clamp(Vector3.Dot(beatHitHeavyPlayerPosition-PlayerPosition,beatHitHeavyPushDirection),0,beatHitHeavyRecoveryBudget));
+                else if(unexplainedTravel < .08f && Mathf.Abs(beatHitTarget.HurtAt-beatHitHeavyHurtStamp)<.001f)
+                    limit += Mathf.Min(.27f,travel);
+            }
+            beatHitApproachPlanned=beatHitApproachRemaining=HasCombatLineTo(beatHitTarget)?Mathf.Min(limit,Mathf.Max(0,toTarget.magnitude-.60f)):0;
+            beatHitApproachConsumed=0;beatHitApproachStart=now;
+            double extension=Math.Max(.065,beatHitApproachPlanned/(beatHitAfterHeavy?5.5f:3.5f));
+            beatHitApproachDuration=extension;
+        }
+
+        // The base finishing strike always lands on its musical beat. Its single 1-damage
+        // physical contact may be upgraded by timing, never duplicated by a second base hit.
+        void PresentBeatHitBody(double now)
+        {
+            if(beatHitBodyPresented||!BeatHitPending||now<SongAt(beatHitBeat))return;
+            ApplyBeatHitApproach(0);
+            beatHitBodyPresented=true;
+            fullBodyMotion?.ContactBeatHitBody(beatHitBeat,now);
+            ResolveBeatHitBaseContact(now);
+        }
+
+        bool BeatHitTargetReachable(FreeEnemy target) => target!=null&&target.Root!=null&&
+            HasCombatLineTo(target)&&BeatHitContactInReach(target)&&
+            !Physics.Linecast(PlayerPosition+Vector3.up*.65f,target.Root.position+Vector3.up*.65f,
+                Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore);
+
+        Vector3 BeatHitImpactPoint(FreeEnemy target)
+        {
+            Vector3 hand=fullBodyMotion!=null?LastBeatHitKnuckle:PlayerPosition+Vector3.up*.7f+facing*.5f;
+            return target.Body!=null&&target.Body.enabled?target.Body.ClosestPoint(hand):target.Root.position+Vector3.up*.7f;
+        }
+
+        void ResolveBeatHitBaseContact(double now)
+        {
+            if(beatHitBaseResolved||!BeatHitPending)return;
+            beatHitBaseResolved=true;
+            var target=beatHitTarget;
+            bool hit=target.IsAlive&&BeatHitTargetReachable(target);
+            var result=Rules.ResolveBeatHitBase(beatHitBeat,hit);
+            if(!result.Accepted)return;
+            LastBeatHitBaseSongTime=now;LastBeatHitBaseDamage=result.Damage;
+            beatHitBaseHit=result.Hit;
+            AttackContactCount++;LastContactBeat=beatHitBeat;LastContactErrorSeconds=now-SongAt(beatHitBeat);
+            LastAttackDamage=result.Damage;LastKnockbackDistance=0;
+            GameplayEvent?.Invoke("AttackContact");
+            if(!hit)return;
+            // The mandatory fourth contact belongs to the player's earned reply. Let the boss
+            // respond to the preceding jabs once this exchange has actually finished.
+            if (target.IsBoss && bossCadence.TryGetValue(target,out var defence) && defence.PressureHits >= 3)
+                defence.LastPressureAt=Clock.AudioElapsed;
+            target.Health=Mathf.Max(TutorialHealthFloor(target),target.Health-result.Damage);beatHitBaseKilled=target.Health==0;
+            combatHurtVoices?.EnemyHurt(target,result.Damage,false,beatHitBaseKilled);
+            bool protectedStrike=target.IsAlive&&(target.Charging||target.Slam.Active||target.BossRushActive||
+                (target.DesignId==1&&target.Telegraphing));
+            if(!protectedStrike)
+            {
+                target.HurtAt=localTime;target.PuppetMotion?.ClearLightChargeRecovery();
+                target.HeavyReaction=target.UppercutReaction=false;
+                target.LightReactionDuration=.14f;target.HitHold=.012f;
+                target.StaggerUntil=Mathf.Max(target.StaggerUntil,localTime+.14f);
+                target.ReactionSide=fullBodyMotion!=null&&fullBodyMotion.BeatHitBodySide=="Left"?1:-1;
+                // Keep the contact stable through the late-input grace. Only a successful
+                // energy upgrade causes physical knockback; the base still visibly flinches.
+            }
+            visualHitstopUntil=Mathf.Max(visualHitstopUntil,localTime+.012f);
+            Vector3 point=BeatHitImpactPoint(target);
+            LastImpactPoint=point;
+            impact?.FinisherBase(target,point,facing,beatHitBaseKilled);
+            RecordTutorialContact(target);SetEnemyHealth(target);
+            GameplayEvent?.Invoke("BeatHitBaseContact");
+            if(beatHitBaseKilled)DefeatEnemy(target,false,.12f);
+        }
+
+        void FinishBeatHitWithoutBonus(double now)
+        {
+            if(!BeatHitPending)return;
+            PresentBeatHitBody(now);
+            fullBodyMotion?.CloseBeatHitBodyResponse(beatHitBeat,now);
+            ClearAttackReply(true);
+            beatHitRecoveryUntil=now+.24;
+            Feedback="";
+        }
+
+        // Pure budget policy: compensate actual CC recoil from this P, not future push or fleeing AI.
+        // The original root/knuckle hit checks remain authoritative after physical movement.
+        static float HeavyReplyApproachLimit(float contactRange,float plannedPush,float actualPush,
+            float currentRange,float unexplainedTravel,float hurtStampDelta,float actualNativeRecovery=0)
+        {
+            if(float.IsNaN(contactRange)||float.IsNaN(plannedPush)||float.IsNaN(actualPush)||
+                float.IsNaN(currentRange)||float.IsNaN(unexplainedTravel)||float.IsNaN(hurtStampDelta)||float.IsNaN(actualNativeRecovery)||
+                contactRange<=0||contactRange>1.10f||plannedPush<=0||plannedPush>1.92f||
+                hurtStampDelta>.001f||unexplainedTravel>.16f||actualNativeRecovery<0||actualNativeRecovery>.40f)return .35f;
+            float earned=Math.Max(0,Math.Min(plannedPush,actualPush));
+            if(currentRange>Math.Min(2.35f,contactRange+earned+actualNativeRecovery+.15f))return .35f;
+            return Math.Min(1.45f,.35f+earned);
+        }
+
+        void ApplyBeatHitApproach(float dt)
+        {
+            if(!BeatHitPending||!beatHitPrepared||beatHitApproachRemaining<=0||IsDodging||PlayerLaunchActive||PlayerReceivingActive)return;
+            float total=beatHitApproachPlanned*Mathf.Clamp01((float)((Clock.AudioElapsed-beatHitApproachStart)/Math.Max(.001,beatHitApproachDuration)));
+            float requested=Mathf.Max(0,total-beatHitApproachConsumed);
+            beatHitApproachConsumed=total;beatHitApproachRemaining=beatHitApproachPlanned-total;
+            // Consume DSP-requested delta even when blocked. Small CC substeps cannot store travel behind walls.
+            while(requested>.00001f){float step=Mathf.Min(.08f,requested);body.Move(beatHitApproachDirection*step);requested-=step;}
+        }
+        bool BeatHitContactInReach(FreeEnemy target)
+        {
+            LastBeatHitRootDistance=Vector3.ProjectOnPlane(target.Root.position-PlayerPosition,Vector3.up).magnitude;
+            LastBeatHitHandSurfaceGap=-1;
+            if(fullBodyMotion==null||!fullBodyMotion.TryGetBeatHitKnuckle(out var knuckle))return LastBeatHitRootDistance<=attackRange;
+            LastBeatHitKnuckle=knuckle;
+            LastBeatHitHandSurfaceGap=target.Body?Vector3.Distance(knuckle,target.Body.ClosestPoint(knuckle)):float.PositiveInfinity;
+            return LastBeatHitRootDistance<=1.12f&&LastBeatHitHandSurfaceGap<=.22f;
+        }
+
+        void ResolveBeatHit()
+        {
+            var target=beatHitTarget;int beat=beatHitBeat;
+            ApplyBeatHitApproach(0);PresentBeatHitBody(Clock.AudioElapsed);
+            bool killedByBase=beatHitBaseKilled;
+            // A lethal base contact may still earn its correctly timed finish, but cannot
+            // award a second kill. Living recipients must still be physically reachable.
+            bool hit=beatHitBaseHit&&target!=null&&target.Root!=null&&
+                (killedByBase?HasCombatLineTo(target):target.IsAlive&&BeatHitTargetReachable(target));
+            var result=Rules.UpgradeBeatHit(beat,hit,replyPerfect);
+            fullBodyMotion?.CloseBeatHitBodyResponse(beat,Clock.AudioElapsed);
+            ClearAttackReply(true);beatHitRecoveryUntil=Clock.AudioElapsed+.24;
+            if(!result.Accepted)return;
+            if(!hit)
+            {
+                Feedback="";Rules.BreakCombo();GameplayEvent?.Invoke("BeatHitMiss");return;
+            }
+            LastBeatHitBonusSongTime=Clock.AudioElapsed;LastBeatHitBonusDamage=result.Damage;
+            LastAttackDamage=LastBeatHitBaseDamage+result.Damage;
+            LastContactErrorSeconds=Clock.AudioElapsed-SongAt(beat);
+            if (!killedByBase)
+            {
+                FinishRhythmLessonOnHit(target, result.Damage);
+                target.Health=Mathf.Max(TutorialHealthFloor(target),target.Health-result.Damage);
+            }
+            GainConfirmedOContact(beat);
+            // The base contact has already played the one character hurt voice.
+            // Damage/bonus still settle, but a committed native rush or airborne slam must finish its motion.
+            bool protectedNative=target.IsAlive&&(target.Slam.Active||target.BossRushActive);
+            if(!killedByBase&&!protectedNative)
+            {
+                target.HurtAt=localTime;
+                if(target.Charging){target.ChargeInterruptions++;target.StrikeFX?.Interrupt();GameplayEvent?.Invoke("EnemyChargeInterrupted");}
+                if(target.IsBoss && target.Telegraphing)target.PhraseStep=(target.PhraseStep+1)%3;
+                else if(!target.IsBoss)target.PhraseStep=0;
+                target.HeavyStrike=false;target.Telegraphing=false;target.ResolveBeat=-1;
+                target.Warning.enabled=false;target.HeavyReaction=true;
+                target.UppercutReaction=target.PuppetMotion!=null&&target.PuppetMotion.heavyHitClip!=null;
+                target.Slam.Cancel();target.HitHold=.055f;
+                float reaction=target.UppercutReaction?Mathf.Max(.65f,target.PuppetMotion.HeavyHitDuration):.65f;
+                target.StaggerUntil=localTime+reaction+target.HitHold;
+                target.NextAttackBeat=Math.Max(target.NextAttackBeat,beat+3);
+                var away=Vector3.ProjectOnPlane(target.Root.position-PlayerPosition,Vector3.up);
+                LastKnockbackDistance=heavyKnockbackDistance;
+                target.BeginPush(away,LastKnockbackDistance,.15f,localTime+target.HitHold,true);
+                EndInterruptedBossAttack(target);
+            }
+            FinisherCount++;finisherUntil=localTime+.5f;Feedback="Beat Hit!";
+            audioSystem.Hit(true,replyPerfect);accentSource.pitch=1f;accentSource.PlayOneShot(finisherSound,.55f);
+            visualHitstopUntil=localTime+.055f;beatHitRecoveryUntil=Clock.AudioElapsed+.30;
+            SetEnemyHealth(target);
+            Vector3 point=BeatHitImpactPoint(target),direction=Vector3.ProjectOnPlane(target.Root.position-PlayerPosition,Vector3.up).normalized;
+            LastImpactPoint=point;
+            bool newlyKilled=!killedByBase&&!target.IsAlive;
+            hud.ReportContactFeedback(true,true,replyPerfect,true,false,true,newlyKilled,Clock.AudioElapsed);
+            worldJudgments?.Hit(point,true,replyPerfect,true,true,target.Root);
+            impact?.Strike(target,point,direction,true,false,true,newlyKilled,4,true,replyPerfect,false);
+            GameplayEvent?.Invoke("OnBeatHit");GameplayEvent?.Invoke("BeatHit");GameplayEvent?.Invoke("Finisher");
+            if(newlyKilled)DefeatEnemy(target,true,.15f);
+        }
+
+        public bool SubmitParry()
+        {
+            if (ParkourMode || !OnboardingAbilitiesUnlocked || !CanAct() || IsDodging) return false;
+            double now = Clock.AudioElapsed;
+            if (EchoActive)
+            {
+                if (EchoListening) return false;
+                if (Math.Abs(now - SongAt(EchoAnswerBeat())) > musicTrack.timingWindowSeconds)
+                {
+                    FinishEcho(false);
+                    return false;
+                }
+                ReplySound(EchoStep == 0 ? .88f : 1.33f);
+                EchoStep++;
+                GameplayEvent?.Invoke("EchoNote");
+                if (EchoStep == 2) FinishEcho(true);
+                return true;
+            }
+            if(TrySubmitBossRushGuard(out bool rushAccepted))return rushAccepted;
+            int incoming = IncomingGuardBeat();
+            if (incoming >= 0 && guardAttempt == incoming) return false;
+            GameplayEvent?.Invoke("GuardAttempt");
+            if (incoming < 0) return false;
+            if (Math.Abs(now - SongAt(incoming)) > musicTrack.timingWindowSeconds)
+            {
+                Feedback = "Parry mistimed";
+                GameplayEvent?.Invoke("ParryMiss");
+                return false;
+            }
+            guardAttempt = incoming;
+            guardBeat = incoming;
+            perfectGuardBeat = Math.Abs(now - SongAt(incoming)) <= Rules.PerfectWindow ? incoming : -1;
+            return true;
+        }
+
+        void OpenEcho(FreeEnemy enemy, int parriedBeat)
+        {
+            if (EchoActive) return;
+            // A successful Boss defense supersedes the old ordinary hit pose; physical launch keeps its lock.
+            if(enemy.IsBoss && !PlayerLaunchActive) fullBodyMotion?.CancelReceiving();
+            LastParriedEnemy=enemy;
+            if (!enemy.PlaysDrumPhrase)
+            {
+                // Leave one beat to punish the cymbal guard without interrupting the player's phrase.
+                float counterWindow = (float)musicTrack.Interval(parriedBeat) + musicTrack.timingWindowSeconds;
+                enemy.StaggerUntil = Mathf.Max(enemy.StaggerUntil, localTime + counterWindow);
+                enemy.HeavyReaction = enemy.UppercutReaction = false;
+                enemy.HitHold = 0;
+                enemy.SwingAt = -100f;
+                enemy.HurtAt = localTime;
+                Feedback = "Cymbal guard staggered · counter next beat";
+                ReplySound(1.20f);
+                GameplayEvent?.Invoke("Parry");
+                OpenCounterOpportunity(enemy, perfectGuardBeat==parriedBeat ? "PerfectParry" : "GuardCounter");
+                return;
+            }
+            // Every successful block offers the same immediate punish, including the drummer.
+            // Taking it ends this exchange; declining it leads into the existing optional Echo.
+            OpenCounterOpportunity(enemy,perfectGuardBeat==parriedBeat ? "PerfectParry" : "GuardCounter");
+            pendingEchoEnemy=enemy;pendingEchoAt=Clock.AudioElapsed+musicTrack.Interval(Clock.CurrentBeat)*3;
+            enemy.StaggerUntil=Mathf.Max(enemy.StaggerUntil,localTime+(float)musicTrack.Interval(parriedBeat));
+            enemy.NextAttackBeat=Math.Max(enemy.NextAttackBeat,parriedBeat+12);
+            GameplayEvent?.Invoke("Parry");
+        }
+
+        void BeginDrumEcho(FreeEnemy enemy,int parriedBeat)
+        {
+            ClearAttackReply();
+            echoEnemy = enemy;
+            echoStart = parriedBeat + 1;
+            echoSpacing = echoedPatterns++ % 2 == 0 ? 1 : 1.5;
+            EchoStep = echoCues = 0;
+            echoAnswerAnnounced = false;
+            GameplayEvent?.Invoke("Parry");
+            GameplayEvent?.Invoke("EchoListen");
+            ReplySound(1.55f);
+            enemy.NextAttackBeat = Math.Max(enemy.NextAttackBeat, parriedBeat + 8);
+        }
+
+        void FinishEcho(bool success)
+        {
+            var enemy = echoEnemy;
+            ClearEcho();
+            if (success && enemy != null && enemy.IsAlive)
+            {
+                enemy.StaggerUntil = Mathf.Max(enemy.StaggerUntil,localTime + 1.2f);
+                audioSystem.Hit(true, true);
+                Feedback = "Echo complete · puppet staggered";
+                OpenCounterOpportunity(enemy, "");
+            }
+            else Feedback = "Echo broken";
+            GameplayEvent?.Invoke(success ? "EchoSuccess" : "EchoMiss");
+        }
+
+        void TickReplies()
+        {
+            double now = Clock.AudioElapsed;
+            if(pendingEchoEnemy!=null)
+            {
+                var waiting=pendingEchoEnemy;
+                if(!waiting.IsAlive||!HasCombatLineTo(waiting)){pendingEchoEnemy=null;pendingEchoAt=-100;}
+                else if(now>pendingEchoAt)
+                {
+                    pendingEchoEnemy=null;pendingEchoAt=-100;
+                    BeginDrumEcho(waiting,Clock.CurrentBeat);
+                }
+            }
+            if (BeatHitPending)
+            {
+                PrepareBeatHitApproach(now);
+                PresentBeatHitBody(now);
+                if (beatHitCommitted && now >= beatHitResolveAt) ResolveBeatHit();
+                else if(beatHitFailed && now>=SongAt(beatHitBeat))FinishBeatHitWithoutBonus(now);
+                else if (!beatHitCommitted && now > SongAt(beatHitBeat) + musicTrack.timingWindowSeconds)
+                {
+                    Rules.BreakCombo(); GameplayEvent?.Invoke("BeatHitMiss");
+                    FinishBeatHitWithoutBonus(now);
+                }
+            }
+            if (!EchoActive) return;
+            if (!echoEnemy.IsAlive || !HasCombatLineTo(echoEnemy)) { ClearEcho(); return; }
+            while (echoCues < 2 && now >= SongAt(echoStart + (echoCues == 0 ? 0 : echoSpacing)))
+            {
+                ReplySound(echoCues == 0 ? .88f : 1.33f);
+                echoCues++;
+                GameplayEvent?.Invoke("EchoCue");
+            }
+            if (!echoAnswerAnnounced && now >= SongAt(echoStart + 2))
+            {
+                echoAnswerAnnounced = true;
+                GameplayEvent?.Invoke("EchoAnswer");
+            }
+            if (echoAnswerAnnounced && now > SongAt(EchoAnswerBeat()) + musicTrack.timingWindowSeconds)
+                FinishEcho(false);
+        }
+    }
+}

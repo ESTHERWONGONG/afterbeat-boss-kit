@@ -1,0 +1,324 @@
+using UnityEngine;
+using UnityEngine.Rendering.Universal;
+using MidnightMusicRoom.Core;
+
+namespace MidnightMusicRoom
+{
+    /// <summary>
+    /// Ground-anchored RPG follow view. The room heading is explicit and independent of the girl's
+    /// attack or sidestep facing. Body animation supplies action feedback, so the camera does not bob.
+    /// </summary>
+    public sealed partial class RearFollowCameraRig : MonoBehaviour
+    {
+        [Min(.8f)] public float distance = 3.5f;
+        [Min(.6f)] public float height = 1.9f;
+        [Range(0f, 1.5f)] public float lookAhead = .5f;
+        [Range(.1f, 1.2f)] public float lookHeight = .5f;
+        [Range(45f, 80f)] public float fieldOfView = 62f;
+        [Range(.01f, .3f)] public float positionSmoothTime = .12f;
+        [Range(.01f, .3f)] public float lateralSmoothTime = .10f;
+        [Range(0f,.15f)] public float motionPredictionTime=.07f;
+        [Range(.02f,.25f)] public float predictionSmoothTime=.09f;
+        [Range(0f,.4f)] public float maximumPrediction=.22f;
+        [Range(.05f, .35f)] public float collisionRadius = .16f;
+        [Range(.01f, .2f)] public float collisionPadding = .07f;
+        [Range(.05f, .6f)] public float collisionRecoveryTime = .36f;
+        [Range(.02f,.2f)] public float collisionEntrySmoothTime=.065f;
+        [Range(0f,.3f)] public float collisionHoldTime=.16f;
+        [Range(0f,.25f)] public float collisionAnticipationRadius=.12f;
+        [Range(62f, 90f)] public float nearWallFieldOfView = 78f;
+        public LayerMask collisionLayers = ~0;
+        [Tooltip("Optional visual/actor root excluded from camera collision queries.")]
+        public Transform ignoredRoot;
+        [System.NonSerialized] public BossGroundImpactPresentation impactFeedback;
+
+        public Camera OutputCamera { get; private set; }
+        public Transform GroundTarget { get; private set; }
+        public bool IsTurning { get; private set; }
+        public bool Paused { get; private set; }
+        public Cell Facing { get; private set; } = new Cell(0, 1);
+        public float CurrentDistance { get; private set; }
+        internal bool bossDuelFraming;
+        internal float phaseShotWeight;
+        internal Vector3 phaseShotFocus;
+        internal float airShotWeight;
+        internal Vector3 airLandingFocus;
+        internal float majorTellWeight;
+        internal Vector3 majorTellTop;
+        float airViewBlend, majorTellBlend;
+        public bool CollisionCompressed { get; private set; }
+
+        readonly RaycastHit[] collisionHits = new RaycastHit[32];
+        Vector3 followedGround, followVelocity,previousGround,filteredGroundVelocity;
+        Quaternion currentYaw = Quaternion.identity, turnFrom, turnTo;
+        float localClock, turnStarted, turnDuration = .45f;
+        float armFraction=1,armVelocity,heldFraction=1,collisionHoldUntil=-1;
+        bool initialized, orbitMode;
+        float orbitPitchDegrees=18f;
+
+        public void Initialize(Transform groundTarget, float cellSize = 1.2f)
+        {
+            if (groundTarget == null) throw new System.ArgumentNullException(nameof(groundTarget));
+            GroundTarget = groundTarget;
+            if (OutputCamera == null)
+            {
+                var output = new GameObject("Rear Follow Main Camera", typeof(Camera));
+                output.tag = "MainCamera";
+                output.transform.SetParent(transform, false);
+                OutputCamera = output.GetComponent<Camera>();
+                OutputCamera.clearFlags = CameraClearFlags.SolidColor;
+                OutputCamera.backgroundColor = Palette.Shadow;
+                OutputCamera.nearClipPlane = .06f;
+                OutputCamera.farClipPlane = Mathf.Max(70f, cellSize * 60f);
+                OutputCamera.fieldOfView = fieldOfView;
+                OutputCamera.allowHDR = true;
+                var data = output.AddComponent<UniversalAdditionalCameraData>();
+                data.renderPostProcessing = true;
+                data.antialiasing = AntialiasingMode.SubpixelMorphologicalAntiAliasing;
+                bool hasListener = false;
+                foreach (var listener in Object.FindObjectsByType<AudioListener>())
+                    if (listener.enabled && listener.gameObject.activeInHierarchy) { hasListener = true; break; }
+                if (!hasListener) output.AddComponent<AudioListener>();
+            }
+            if(GetComponent<CameraNearSubjectFade>()==null)gameObject.AddComponent<CameraNearSubjectFade>();
+            initialized = true;
+            ResetView(new Cell(0, 1));
+        }
+
+        public void SetFacing(Cell direction, bool snap = false, float duration = .45f)
+        {
+            if (OutputCamera == null || (direction.X == 0 && direction.Z == 0)) return;
+            Facing = direction;
+            Quaternion requested = Quaternion.LookRotation(new Vector3(direction.X, 0, direction.Z), Vector3.up);
+            if (snap)
+            {
+                currentYaw = turnFrom = turnTo = requested;
+                IsTurning = false;
+                return;
+            }
+            if (IsTurning && Quaternion.Angle(turnTo, requested) < .01f) return;
+            if (Quaternion.Angle(currentYaw, requested) < .01f)
+            {
+                currentYaw = turnFrom = turnTo = requested;
+                IsTurning = false;
+                return;
+            }
+            turnFrom = currentYaw;
+            turnTo = requested;
+            turnStarted = localClock;
+            turnDuration = Mathf.Clamp(duration, .05f, 2f);
+            IsTurning = true;
+        }
+
+        /// <summary>Continuous free-action camera input; staged grid cameras keep their own headings.</summary>
+        public void SetOrbitAngles(float yawDegrees,float pitchDegrees)
+        {
+            if(float.IsNaN(yawDegrees)||float.IsInfinity(yawDegrees)||float.IsNaN(pitchDegrees)||float.IsInfinity(pitchDegrees))return;
+            orbitMode=true;orbitPitchDegrees=Mathf.Clamp(pitchDegrees,10,30);
+            currentYaw=turnFrom=turnTo=Quaternion.Euler(0,yawDegrees,0);
+            IsTurning=false;
+        }
+
+        public void SetPaused(bool paused) { Paused = paused; }
+
+        public void ResetView(Cell facing)
+        {
+            scriptedCameraPriority=false;ResetLaserView();ResetRoutePresentation();
+            Paused = false;
+            orbitMode=false;
+            localClock = 0;
+            followVelocity = Vector3.zero;
+            filteredGroundVelocity=Vector3.zero;
+            armVelocity = 0;armFraction=heldFraction=1;collisionHoldUntil=-1;
+            if (GroundTarget != null) followedGround = previousGround = GroundTarget.position;
+            SetFacing(facing, true);
+            ApplyPose(0, true);
+        }
+
+        // The visible girl's body and mallet already express these actions. Keep the view stable.
+        public void Attack() { }
+        public void Jump(float duration = .6f) { }
+        public void Hurt() { }
+
+        void LateUpdate()
+        {
+            if (Paused || !initialized || OutputCamera == null || GroundTarget == null) return;
+            float delta = Mathf.Min(Time.unscaledDeltaTime, .1f);
+            localClock += Time.unscaledDeltaTime;
+            ApplyPose(delta, false);
+        }
+
+        void OnValidate()
+        {
+            if (!initialized || OutputCamera == null || GroundTarget == null) return;
+            bool wasPaused = Paused;
+            ResetView(Facing);
+            Paused = wasPaused;
+        }
+
+        void ApplyPose(float delta, bool snap)
+        {
+            if (OutputCamera == null || GroundTarget == null) return;
+            Vector3 ground=GroundTarget.position;
+            Vector3 lead=Vector3.zero;
+            if(snap)
+            {
+                followedGround=previousGround=ground;filteredGroundVelocity=followVelocity=Vector3.zero;
+            }
+            else if(delta>.00001f)
+            {
+                Vector3 velocity=(ground-previousGround)/delta;velocity.y=0;
+                velocity=Vector3.ClampMagnitude(velocity,7f);
+                filteredGroundVelocity=Vector3.Lerp(filteredGroundVelocity,velocity,
+                    1f-Mathf.Exp(-delta/Mathf.Max(.02f,predictionSmoothTime)));
+                lead=Vector3.ClampMagnitude(filteredGroundVelocity*motionPredictionTime,maximumPrediction);
+                Vector3 target=ground+lead;
+                // Modest prediction compensates smoothing lag without tracking jump animation.
+                // Extra catch-up is gradual: no hard framing clamp or large dead zone.
+                float error=Vector3.ProjectOnPlane(ground-followedGround,Vector3.up).magnitude;
+                float catchup=Mathf.Lerp(1f,.72f,Mathf.SmoothStep(0,1,Mathf.InverseLerp(.35f,.8f,error)));
+                Vector3 heading=currentYaw*Vector3.forward;
+                float sx=Mathf.Lerp(lateralSmoothTime,positionSmoothTime,Mathf.Abs(heading.x))*catchup;
+                float sz=Mathf.Lerp(lateralSmoothTime,positionSmoothTime,Mathf.Abs(heading.z))*catchup;
+                followedGround.x=Mathf.SmoothDamp(followedGround.x,target.x,ref followVelocity.x,Mathf.Max(.01f,sx),Mathf.Infinity,delta);
+                followedGround.z=Mathf.SmoothDamp(followedGround.z,target.z,ref followVelocity.z,Mathf.Max(.01f,sz),Mathf.Infinity,delta);
+            }
+            previousGround=ground;followedGround.y=ground.y;
+            transform.SetPositionAndRotation(followedGround, Quaternion.identity);
+            if (IsTurning)
+            {
+                float progress = Mathf.Clamp01((localClock - turnStarted) / turnDuration);
+                float smooth = progress*progress*progress*(progress*(progress*6f-15f)+10f);
+                currentYaw = Quaternion.Slerp(turnFrom, turnTo, smooth);
+                if (progress >= 1f) { currentYaw = turnTo; IsTurning = false; }
+            }
+            else currentYaw = turnTo;
+
+            Vector3 forward = currentYaw * Vector3.forward;
+            // Keep the normal viewing angle while the collision boom contracts. A horizontal
+            // boom at fixed world height turned an ordinary rear shot into an 80-degree top view.
+            float basePitch=Mathf.Clamp(Mathf.Atan2(height-lookHeight,Mathf.Max(.1f,distance+lookAhead))*Mathf.Rad2Deg,5,30);
+            float pivotHeight=height-distance*Mathf.Tan(basePitch*Mathf.Deg2Rad);
+            float pitch=orbitMode?orbitPitchDegrees:basePitch;
+            float poseHeight=orbitMode?pivotHeight+distance*Mathf.Tan(pitch*Mathf.Deg2Rad):height;
+            float airTarget=bossDuelFraming ? airShotWeight : 0;
+            airViewBlend=snap?airTarget:Mathf.MoveTowards(airViewBlend,airTarget,delta/.38f);
+            float airFrame=airViewBlend;
+            Vector3 toTell=Vector3.ProjectOnPlane(majorTellTop-ground,Vector3.up);
+            float frontWeight=Mathf.SmoothStep(0,1,Mathf.InverseLerp(.15f,.75f,Vector3.Dot(forward,toTell.normalized)));
+            float tellTarget=bossDuelFraming ? majorTellWeight*frontWeight : 0;
+            majorTellBlend=snap?tellTarget:Mathf.MoveTowards(majorTellBlend,tellTarget,delta/.24f);
+            float wide=Mathf.Max(airFrame,majorTellBlend);
+            Vector3 desired = followedGround - forward * (distance+wide*1.9f) + Vector3.up * (poseHeight+wide*.65f);
+            // Both collision and contraction use a ground-anchored torso pivot. The camera moves
+            // diagonally forward/down toward it; the target never becomes a point below the camera.
+            Vector3 origin = ground + Vector3.up*pivotHeight;
+            Vector3 arm = desired - origin;
+            float maximum = arm.magnitude;
+            Vector3 armDirection = maximum > .001f ? arm / maximum : -forward;
+            float hardAllowed=FindAllowedDistance(origin,armDirection,maximum,collisionRadius);
+            float softAllowed=FindAllowedDistance(origin,armDirection,maximum,collisionRadius+collisionAnticipationRadius);
+            if(lead.sqrMagnitude>.00001f)
+                softAllowed=Mathf.Min(softAllowed,FindAllowedDistance(origin+lead,armDirection,maximum,collisionRadius+collisionAnticipationRadius));
+            float hardFraction=maximum>.001f?Mathf.Clamp01(hardAllowed/maximum):1;
+            float softFraction=maximum>.001f?Mathf.Clamp01(softAllowed/maximum):1;
+            if(softFraction<.995f&&softFraction<heldFraction-.002f)
+            {
+                heldFraction=softFraction;
+                collisionHoldUntil=localClock+collisionHoldTime;
+            }
+            if(localClock>=collisionHoldUntil)heldFraction=softFraction;
+            float targetFraction=localClock<collisionHoldUntil?Mathf.Min(softFraction,heldFraction):softFraction;
+            float smoothTime=targetFraction<armFraction?collisionEntrySmoothTime:collisionRecoveryTime;
+            if(snap)armFraction=targetFraction;
+            else armFraction=Mathf.SmoothDamp(armFraction,targetFraction,ref armVelocity,
+                Mathf.Max(.02f,smoothTime),Mathf.Infinity,delta);
+            // The soft probe starts easing early. The smaller hard probe remains an immediate
+            // final safety constraint; smooth motion never takes priority over not crossing a wall.
+            if(armFraction>hardFraction){armFraction=hardFraction;armVelocity=0;}
+            armFraction=Mathf.Clamp01(armFraction);
+            if(armFraction>.9995f&&targetFraction>=1){armFraction=1;armVelocity=0;}
+            Vector3 position=origin+armDirection*(maximum*armFraction);
+            CurrentDistance=Vector3.ProjectOnPlane(position-ground,Vector3.up).magnitude;
+            CollisionCompressed=armFraction<.995f||hardFraction<.995f;
+
+            // Near-wall framing and the two-beat phase accent share the collision-tested boom.
+            float framing = bossDuelFraming ? Mathf.SmoothStep(0,1,1-armFraction) : 0;
+            OutputCamera.fieldOfView=Mathf.Lerp(fieldOfView,Mathf.Max(fieldOfView,nearWallFieldOfView),framing);
+            Quaternion viewRotation=currentYaw*Quaternion.Euler(pitch,0,0);
+            if (bossDuelFraming && phaseShotWeight > 0)
+            {
+                OutputCamera.fieldOfView += 5 * phaseShotWeight;
+                Vector3 aim = phaseShotFocus - position;
+                if (Vector3.Dot(aim,viewRotation*Vector3.forward) > .1f)
+                {
+                    var framed = Quaternion.RotateTowards(viewRotation,Quaternion.LookRotation(aim),12);
+                    viewRotation = Quaternion.Slerp(viewRotation,framed,phaseShotWeight);
+                }
+            }
+            if(airFrame>0)
+            {
+                Vector3 top=airLandingFocus-position;
+                Vector3 low=ground-forward*.75f-position;
+                if(Vector3.Dot(top,viewRotation*Vector3.forward)>0 && low.sqrMagnitude>.01f)
+                {
+                    Vector3 middle=top.normalized+low.normalized;
+                    var aimed=Quaternion.RotateTowards(viewRotation,Quaternion.LookRotation(middle),32);
+                    viewRotation=Quaternion.Slerp(viewRotation,aimed,airFrame);
+                    float fit=Mathf.Clamp(Vector3.Angle(top,low)+14,fieldOfView+6,87);
+                    OutputCamera.fieldOfView=Mathf.Lerp(OutputCamera.fieldOfView,Mathf.Max(OutputCamera.fieldOfView,fit),airFrame);
+                }
+            }
+            // Fit the actual hands and the ground dodge space inside the vertical view.
+            // Correct pitch only; the player's orbit and the collision-tested arm retain control.
+            if(majorTellBlend>0)
+            {
+                Quaternion inverseYaw=Quaternion.Inverse(currentYaw);
+                Vector3 high=inverseYaw*(majorTellTop-position);
+                Vector3 low=inverseYaw*(ground-forward*.65f-position);
+                if(high.z>.1f && low.z>.1f)
+                {
+                    float topAngle=Mathf.Atan2(high.y,high.z)*Mathf.Rad2Deg;
+                    float lowAngle=Mathf.Atan2(low.y,low.z)*Mathf.Rad2Deg;
+                    float desiredFov=Mathf.Clamp(topAngle-lowAngle+19,OutputCamera.fieldOfView,89);
+                    OutputCamera.fieldOfView=Mathf.Lerp(OutputCamera.fieldOfView,desiredFov,majorTellBlend);
+                    Vector3 direction=viewRotation*Vector3.forward;
+                    float currentElevation=Mathf.Asin(Mathf.Clamp(direction.y,-1,1))*Mathf.Rad2Deg;
+                    float desiredElevation=Mathf.Max(currentElevation,topAngle-desiredFov*.5f+10);
+                    float correction=Mathf.Clamp(desiredElevation-currentElevation,0,38)*majorTellBlend;
+                    viewRotation*=Quaternion.Euler(-correction,0,0);
+                }
+            }
+            if(impactFeedback!=null)
+            {
+                var localOffset=Vector3.ClampMagnitude(impactFeedback.CameraLocalPositionOffset,Mathf.Max(0,collisionPadding*.45f));
+                var worldOffset=viewRotation*localOffset;float len=worldOffset.magnitude;
+                if(len>.000001f)
+                {
+                    float allowed=len;int count=Physics.SphereCastNonAlloc(position,collisionRadius,worldOffset/len,collisionHits,len,collisionLayers,QueryTriggerInteraction.Ignore);
+                    for(int i=0;i<count;i++){var hit=collisionHits[i];if(hit.collider==null||hit.collider.transform.IsChildOf(transform)||(ignoredRoot!=null&&hit.collider.transform.IsChildOf(ignoredRoot)))continue;allowed=Mathf.Min(allowed,Mathf.Max(0,hit.distance-.003f));}
+                    position+=worldOffset/len*allowed;
+                }
+                viewRotation*=Quaternion.Euler(impactFeedback.CameraLocalEulerOffset);
+            }
+            ApplyLaserCorridorPose(ref position,ref viewRotation,delta,snap);
+            ApplyRoutePresentation(ref position,ref viewRotation,delta,snap);
+            OutputCamera.transform.SetPositionAndRotation(position,viewRotation);
+        }
+
+        float FindAllowedDistance(Vector3 origin, Vector3 direction, float maximum,float radius)
+        {
+            float allowed = maximum;
+            int count = Physics.SphereCastNonAlloc(origin, radius, direction, collisionHits,
+                maximum, collisionLayers, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < count; i++)
+            {
+                var hit = collisionHits[i];
+                if (hit.collider == null || hit.collider.transform.IsChildOf(transform)) continue;
+                if (ignoredRoot != null && hit.collider.transform.IsChildOf(ignoredRoot)) continue;
+                allowed = Mathf.Min(allowed, Mathf.Max(.025f, hit.distance - collisionPadding));
+            }
+            return allowed;
+        }
+    }
+}

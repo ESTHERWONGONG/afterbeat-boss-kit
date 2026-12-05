@@ -1,0 +1,255 @@
+using System;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.InputSystem;
+using UnityEngine.Playables;
+
+namespace MidnightMusicRoom
+{
+    public sealed partial class FreeRhythmCombatController
+    {
+        [Header("Story before the lesson")]
+        public bool playStoryIntroOnStart=true;
+        public string storyIntroMovie="AfterbeatStoryIntro.mp4";
+        StoryIntroVideoPresentation storyIntro;
+        bool storyIntroCompleted,storyReleasingRun;
+        public bool StoryIntroActive=>storyIntro!=null&&storyIntro.BlocksGameplay;
+        public bool StoryIntroVisible=>storyIntro!=null;
+        public string StoryIntroState=>storyIntro?storyIntro.State:"Hidden";
+        public StoryIntroVideoPresentation StoryIntroPresentation=>storyIntro;
+        public int StoryIntroPlayCount {get;private set;}
+
+        bool BeginStoryIntroBeforeStart()
+        {
+            if(StoryIntroActive)return true;
+            if(!playStoryIntroOnStart||storyIntroCompleted)return false;
+            storyCursorStarting=true;
+            try
+            {
+                ReleaseMouseCapture();requestedMove=Vector2.zero;
+                storyIntro=StoryIntroVideoPresentation.Create(hud.transform,storyIntroMovie,ReleaseStoryIntoLesson);
+                StoryIntroPlayCount++;
+                hud.ShowStoryMovieMenu(false,storyIntro.transform);
+                UpdateScriptedCameraPriority();
+                return true;
+            }
+            finally{storyCursorStarting=false;ApplyCursorPresentation();}
+        }
+        void ReleaseStoryIntoLesson()
+        {
+            storyIntroCompleted=true;Paused=false;storyReleasingRun=true;
+            try{RestartRun();}finally{storyReleasingRun=false;}
+            UpdateScriptedCameraPriority();
+        }
+        public bool SkipStoryIntro()=>storyIntro!=null&&storyIntro.RequestSkip();
+        bool TickStoryIntro()
+        {
+            if(storyIntro==null)return false;
+            bool blocked=StoryIntroActive;
+            bool focused=ReadHardwareInput&&CanReadHardware()&&Application.isFocused;
+            var keyboard=focused?Keyboard.current:null;
+            var mouse=focused?Mouse.current:null;
+            bool held=(keyboard!=null&&keyboard.anyKey.isPressed)||(mouse!=null&&(mouse.leftButton.isPressed||mouse.rightButton.isPressed||mouse.middleButton.isPressed));
+            bool fadingTitle=storyIntro.TitleTransitionActive;
+            if(blocked&&!fadingTitle)
+            {
+                if(Paused)ReadSystemKeys(keyboard);
+                else if(keyboard!=null&&keyboard.escapeKey.wasPressedThisFrame)TogglePause();
+                else if(!hud.ConsumedMenuInput&&keyboard!=null&&(keyboard.enterKey.wasPressedThisFrame||keyboard.numpadEnterKey.wasPressedThisFrame||keyboard.spaceKey.wasPressedThisFrame))SkipStoryIntro();
+            }
+            if(storyIntro!=null)storyIntro.Advance(Time.unscaledDeltaTime,held);
+            if(fadingTitle&&storyIntro!=null)
+            {
+                hud.FadeStoryTitleAudio(storyIntro.BlackAlpha);
+                if(!storyIntro.TitleTransitionActive)hud.ShowStoryMovieMenu(false,storyIntro.transform);
+            }
+            UpdateScriptedCameraPriority();
+            return StoryIntroActive;
+        }
+        bool ToggleStoryIntroPause()
+        {
+            if(!StoryIntroActive)return false;
+            if(storyIntro.TitleTransitionActive)return true;
+            Paused=!Paused;storyIntro.SetPaused(Paused);ReleaseMouseCapture();
+            hud.ShowStoryMovieMenu(Paused,storyIntro.transform);ApplyCursorPresentation();
+            GameplayEvent?.Invoke(Paused?"StoryIntroPaused":"StoryIntroResumed");return true;
+        }
+        void CancelStoryIntroForRestart()
+        {
+            if(storyReleasingRun)return;
+            if(storyIntro!=null){storyIntro.Abort();storyIntro=null;storyIntroCompleted=true;}
+        }
+
+        [Header("Boss doorway — independent optional cinematic")]
+        [Tooltip("Optional Timeline after the downstairs landing, before the Boss enters. Empty plays a short safe camera bridge.")]
+        public PlayableDirector bossEntryCinematic;
+        [Tooltip("Optional shot transform animated by that Timeline. The final camera follows this anchor, keeping one camera writer.")]
+        public Transform bossEntryCameraAnchor;
+        public Transform BossEntryCameraAnchor=>bossEntryCameraAnchor;
+        public UnityEvent bossEntryStarted=new UnityEvent();
+        public UnityEvent bossEntryFinished=new UnityEvent();
+        public bool BossEntryTransitionActive {get;private set;}
+        public bool BossEntryTransitionComplete {get;private set;}
+        public int BossEntryTransitionCount {get;private set;}
+        public bool BossEntrySeen=>bossEntrySeen;
+        public bool BossEntryGateBlocksWave=>BossEntryTransitionActive||
+            (EntranceTutorialConfigured&&linkedMap!=null&&Section==ClockyardSection.Chapel&&!BossEntryTransitionComplete);
+        public static Vector3 BossEntrySafeGround=>new Vector3(47.4f,-3.24f,53.4f);
+        public float BossEntryCameraWeight
+        {
+            get
+            {
+                if(!BossEntryTransitionActive||Clock==null)return 0;
+                float enter=Mathf.SmoothStep(0,1,(float)((Clock.AudioElapsed-bossEntryStartedAt)/.75));
+                float leave=bossEntryClosingAt<0?1:1-Mathf.SmoothStep(0,1,(float)((Clock.AudioElapsed-bossEntryClosingAt)/.8));
+                return enter*leave;
+            }
+        }
+        bool bossEntrySeen,bossEntryDirectorPlaying;
+        double bossEntryStartedAt,bossEntryDeadline,bossEntryClosingAt=-100;
+        bool TryBeginBossEntryTransition()
+        {
+            if(Section==ClockyardSection.Chapel)return false; // Standalone lesson owns this entry.
+            if(!HasStarted||Paused||Rules.Dead||Rules.Won||BossEntryTransitionComplete||BossEntryTransitionActive||
+                linkedMap==null||!ChapelDoorOpen||RunDefeatedCount<PreBossEnemyCount||Section<ClockyardSection.LampCloister)return false;
+            Vector3 p=PlayerPosition;
+            if(p.x<46.92f||p.x>50.16f||Mathf.Abs(p.z-53.4f)>1.65f||Mathf.Abs(p.y+3.24f)>1.1f)return false;
+            BossEntryTransitionActive=true;BossEntryTransitionCount++;
+            bossEntryStartedAt=Clock.AudioElapsed;bossEntryClosingAt=-100;
+            bossEntryDeadline=bossEntryStartedAt+Math.Max(1.8,musicTrack.Interval(Clock.CurrentBeat)*4);
+            ClearEcho();CancelAttackPipeline();ClearGrooveIntent();requestedMove=Vector2.zero;ReleaseMouseCapture();
+            bossEntryDirectorPlaying=false;
+            if(bossEntryCinematic!=null&&bossEntryCinematic.playableAsset!=null)
+            {
+                bossEntryCinematic.timeUpdateMode=DirectorUpdateMode.UnscaledGameTime;
+                bossEntryCinematic.extrapolationMode=DirectorWrapMode.Hold;
+                bossEntryCinematic.time=0;bossEntryCinematic.Play();bossEntryDirectorPlaying=true;
+                double duration=bossEntryCinematic.duration;
+                bossEntryDeadline=bossEntryStartedAt+(double.IsInfinity(duration)||double.IsNaN(duration)?30:Math.Min(120,Math.Max(1,duration)));
+            }
+            UpdateScriptedCameraPriority();bossEntryStarted?.Invoke();GameplayEvent?.Invoke("BossEntryStarted");return true;
+        }
+        void TickBossEntryTransition()
+        {
+            if(BossHallSurveyActive){TickBossHallSurvey();return;}
+            if(BossClassIntroActive){TickBossClassIntro();return;}
+            if(!BossEntryTransitionActive)return;
+            if(!HasStarted||Rules.Dead||Rules.Won){ResetBossEntryTransition();return;}
+            if(Paused)return;
+            if(bossEntryClosingAt<0)
+            {
+                bool done=Clock.AudioElapsed>=bossEntryDeadline;
+                if(bossEntryDirectorPlaying&&bossEntryCinematic!=null&&bossEntryCinematic.state!=PlayState.Playing&&bossEntryCinematic.time>.01)done=true;
+                if(done)CompleteBossEntryTransition();
+            }
+            else if(Clock.AudioElapsed-bossEntryClosingAt>=.8)
+            {
+                if(bossEntryCinematic!=null&&bossEntryDirectorPlaying)bossEntryCinematic.Stop();
+                bossEntryDirectorPlaying=false;BossEntryTransitionActive=false;BossEntryTransitionComplete=bossEntrySeen=true;
+                bossEntryFinished?.Invoke();GameplayEvent?.Invoke("BossEntryFinished");UpdateScriptedCameraPriority();
+            }
+        }
+        // External Timeline/video completion asks for the same smooth return; it cannot release combat before the camera.
+        public void CompleteBossEntryTransition()
+        {if(BossEntryTransitionActive&&bossEntryClosingAt<0)bossEntryClosingAt=Clock.AudioElapsed;}
+        void PauseBossEntryTransition(bool paused)
+        {
+            if(!BossEntryTransitionActive||!bossEntryDirectorPlaying||bossEntryCinematic==null)return;
+            if(paused)bossEntryCinematic.Pause();else bossEntryCinematic.Resume();
+        }
+        void ResetBossEntryTransition()
+        {
+            if(bossEntryDirectorPlaying&&bossEntryCinematic!=null)bossEntryCinematic.Stop();
+            bossEntryDirectorPlaying=false;BossEntryTransitionActive=false;BossEntryTransitionComplete=bossEntrySeen;
+            bossEntryStartedAt=bossEntryDeadline=0;bossEntryClosingAt=-100;
+            UpdateScriptedCameraPriority();
+        }
+        void ClearBossEntryMemory()
+        {bossEntrySeen=false;BossEntryTransitionComplete=false;BossEntryTransitionCount=0;}
+        void UpdateScriptedCameraPriority()
+        {
+            if(CameraRig!=null)CameraRig.SetScriptedCameraPriority(StoryIntroActive||TutorialCameraActive||TutorialTransitionActive||BossEntryTransitionActive||(Rules!=null&&Rules.Dead));
+            ApplyCursorPresentation();
+        }
+
+        bool cursorPresentationStopping,storyCursorStarting;
+        bool CursorMenuVisible
+        {
+            get
+            {
+                if(hud==null)return false;
+                if(CursorCinematicActive)
+                {
+                    // Stale Ready/Paused page strings must not override Start/resume this frame.
+                    if(!Paused||(hud.MenuPage!="Paused"&&hud.MenuPage!="Guide"))return false;
+                    var panel=hud.GetComponentInChildren<AfterbeatMenuPanel>(false);
+                    return panel!=null&&panel.isActiveAndEnabled;
+                }
+                return hud.MenuPage=="Ready"||hud.MenuPage=="Paused"||hud.MenuPage=="Guide"||hud.MenuPage=="Lost"||hud.MenuPage=="Won";
+            }
+        }
+        bool CursorCinematicActive =>
+            storyCursorStarting||(storyIntro!=null&&storyIntro.State!="Done"&&storyIntro.State!="Aborted") ||
+            TutorialCameraActive||TutorialTransitionActive||BossEntryTransitionActive;
+        // Includes the Start title fade and the final movie-to-lesson reveal, not just the playable frames.
+        public bool CinematicCursorHidden => !cursorPresentationStopping&&isActiveAndEnabled&&
+            !returningToTitle&&!CursorMenuVisible&&(Rules==null||(!Rules.Dead&&!Rules.Won))&&
+            CursorCinematicActive&&!(storyIntro!=null&&storyIntro.SkipButtonHovered)&&Application.isFocused&&CanReadHardware();
+
+        void ApplyCursorPresentation()
+        {
+            if(cursorPresentationStopping||!isActiveAndEnabled)return;
+            bool focused=Application.isFocused&&CanReadHardware();
+            bool cinematic=CinematicCursorHidden;
+            if(!focused||CursorMenuVisible||Paused||!HasStarted||returningToTitle||
+                (Rules!=null&&(Rules.Dead||Rules.Won))||cinematic)mouseCaptured=false;
+            AfterbeatCursorPresentation.Set(this,focused&&(cinematic||mouseCaptured),focused&&mouseCaptured);
+        }
+        // Other Update paths may release capture. Resolve once more before rendering, without taking mouse-look ownership.
+        void LateUpdate()=>ApplyCursorPresentation();
+        void OnEnable(){cursorPresentationStopping=false;ApplyCursorPresentation();}
+        void OnDisable()
+        {
+            cursorPresentationStopping=true;mouseCaptured=false;
+            AfterbeatCursorPresentation.Release(this);
+        }
+        void DisposeCinematics()
+        {
+            if(storyIntro!=null)storyIntro.Abort();storyIntro=null;
+            if(bossEntryDirectorPlaying&&bossEntryCinematic!=null)bossEntryCinematic.Stop();
+            if(CameraRig!=null)CameraRig.SetScriptedCameraPriority(false);
+        }
+    }
+
+    // Boot and gameplay occupy different scenes. Only the last writer may release its cursor claim.
+    // An outgoing scene's OnDisable must not expose a cursor already hidden by the new cinematic owner.
+    internal static class AfterbeatCursorPresentation
+    {
+        static UnityEngine.Object owner;
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSplashScreen)]
+        static void InitializePlayerCursor()
+        {
+            owner=null;
+            if(Application.isEditor)return;
+            Cursor.lockState=CursorLockMode.None;
+            Cursor.visible=false;
+        }
+        internal static void Set(UnityEngine.Object source,bool hidden,bool captured)
+        {
+            owner=source;
+            // The installed game uses keyboard menus. Pointer visibility must not depend
+            // on mouse-look capture, menu pages, or hovering a movie's skip button.
+            hidden|=!Application.isEditor&&Application.isFocused;
+            var mode=captured?CursorLockMode.Locked:CursorLockMode.None;
+            if(Cursor.lockState!=mode)Cursor.lockState=mode;
+            if(Cursor.visible==hidden)Cursor.visible=!hidden;
+        }
+        internal static void Release(UnityEngine.Object source)
+        {
+            if(!ReferenceEquals(owner,source))return;
+            owner=null;Cursor.lockState=CursorLockMode.None;
+            // Keep scene hand-offs hidden in the Player, but release the desktop/editor.
+            Cursor.visible=Application.isEditor||!Application.isFocused;
+        }
+    }
+}

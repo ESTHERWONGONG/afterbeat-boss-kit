@@ -1,0 +1,266 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace MidnightMusicRoom
+{
+    internal enum PuppetStrikeResult { Air, Guarded, Hit }
+
+    // Each puppet plays its printed percussion accent in the world, on the same timeline as its strike.
+    [DefaultExecutionOrder(885)]
+    internal sealed class PuppetStrikePresentation : MonoBehaviour
+    {
+        FreeRhythmCombatController game;
+        FreeRhythmCombatController.FreeEnemy enemy;
+        Transform limb;
+        LineRenderer trail;
+        MeshRenderer stamp;
+        Mesh mesh;
+        Material ink;
+        MaterialPropertyBlock properties,trailProperties;
+        AudioSource voice;
+        AudioClip sound;
+        CombatImpactPresentation combatImpact;
+        AttackPhaseLight phaseLight;
+        double lastSwingAt=-100;
+        Texture2D silhouette;
+        Color color;
+        readonly Vector3[] samples = new Vector3[8];
+        int count;
+        float height, size, life, roll;
+        double onset = -100;
+        Vector3 point;
+        PuppetStrikeResult result;
+        bool drum, boss, lightBreakAccent, incomingGuardAccent;
+
+        internal static PuppetStrikePresentation Attach(FreeRhythmCombatController controller, FreeRhythmCombatController.FreeEnemy puppet)
+        {
+            if (puppet.PuppetMotion == null) return null;
+            var obj = new GameObject("PuppetStrike_Performance");
+            obj.transform.SetParent(puppet.Root, false);
+            var fx = obj.AddComponent<PuppetStrikePresentation>();
+            fx.Prepare(controller, puppet);
+            return fx;
+        }
+
+        void Prepare(FreeRhythmCombatController controller, FreeRhythmCombatController.FreeEnemy puppet)
+        {
+            game = controller;
+            enemy = puppet;
+            boss = puppet.IsBoss;
+            drum = puppet.PlaysDrumPhrase;
+            height = Mathf.Clamp(puppet.PuppetMotion.modelHeight, .60f, 5);
+            var animator = puppet.PuppetMotion.modelAnimator;
+            limb = animator && animator.isHuman ? animator.GetBoneTransform(drum || boss ? HumanBodyBones.RightHand : HumanBodyBones.RightFoot) : null;
+            color = boss ? new Color(1.74f, 1.28f, .63f) : drum ? new Color(1.49f, 1.16f, .68f) : new Color(1.31f, 1.02f, .55f);
+            string prefix = boss ? "Bell" : drum ? "Snare" : "Cymbal";
+            silhouette = Resources.Load<Texture2D>("Clockyard/ContactWords/" + prefix + "Strike");
+            ink = new Material(Resources.Load<Shader>("MidnightHUD/WorldBeatNotes")) { name = prefix + "_StrikeInk" };
+            ink.SetColor("_Tint",Color.white);
+            properties = new MaterialPropertyBlock();trailProperties=new MaterialPropertyBlock();
+            phaseLight=AttackPhaseLight.Create(transform,game,height/1.65f);
+            var card = new GameObject(prefix + "_Contact");
+            card.transform.SetParent(transform, false);
+            mesh = new Mesh {name="PercussionAccentCard"};
+            mesh.vertices = new[]{new Vector3(-.5f,-.5f),new Vector3(-.5f,.5f),new Vector3(.5f,.5f),new Vector3(.5f,-.5f)};
+            mesh.uv = new[]{Vector2.zero,Vector2.up,Vector2.one,Vector2.right};
+            mesh.colors = new[]{Color.white,Color.white,Color.white,Color.white};
+            mesh.triangles = new[]{0,1,2,0,2,3};
+            card.AddComponent<MeshFilter>().sharedMesh = mesh;
+            stamp = card.AddComponent<MeshRenderer>(); stamp.sharedMaterial = ink;
+            stamp.receiveShadows = false; stamp.shadowCastingMode = ShadowCastingMode.Off; stamp.enabled = false;
+            trail = new GameObject(prefix + "_Swing").AddComponent<LineRenderer>();
+            trail.transform.SetParent(transform,false); trail.useWorldSpace = true; trail.sharedMaterial = ink;
+            trail.shadowCastingMode = ShadowCastingMode.Off; trail.receiveShadows = false;
+            trail.numCornerVertices = 2; trail.numCapVertices = 2; trail.positionCount = 0;
+            trail.startWidth = .002f; trail.endWidth = height * (boss ? .036f : .024f);
+            trail.startColor = new Color(color.r,color.g,color.b,0); trail.endColor = new Color(color.r,color.g,color.b,.8f);
+            voice = gameObject.AddComponent<AudioSource>();
+            voice.playOnAwake = false; voice.spatialBlend = .72f; voice.minDistance = 1.8f; voice.maxDistance = 14;
+            sound = Percussion(prefix, boss, drum);
+            game.GameplayEvent += OnGameEvent;
+        }
+
+        internal void Interrupt(bool followLightRecovery=false)
+        {
+            Resolve(PuppetStrikeResult.Guarded);
+            lightBreakAccent=followLightRecovery;
+            point=enemy.Root.position+Vector3.up*(height*.62f);
+            size*=1.35f;life=.32f;
+            phaseLight.Contact(point,-enemy.Root.forward,true,false,true,true);
+        }
+
+        internal void Resolve(PuppetStrikeResult outcome)
+        {
+            if (!game.HasStarted || !game.ActiveCamera) return;
+            result = outcome;lightBreakAccent=incomingGuardAccent=false;
+            UpdateStrikeLimb();
+            var tip = limb ? limb.position : enemy.Root.position + Vector3.up * (height * .52f);
+            var toward = Vector3.ProjectOnPlane(enemy.Root.position-game.PlayerPosition, Vector3.up).normalized;
+            // A miss belongs to the moving extremity, a hit to the player's near surface.
+            point = outcome == PuppetStrikeResult.Air ? tip : game.PlayerPosition +
+                toward*.17f + Vector3.up*Mathf.Clamp(tip.y - game.PlayerPosition.y, .43f, 1.12f);
+            float weight = Mathf.Clamp(height / 1.65f,.55f,2.1f);
+            size = (.82f * weight)*(enemy.HeavyStrike?1.28f:1) * (outcome==PuppetStrikeResult.Air ? .53f : 1);
+            life = outcome==PuppetStrikeResult.Air ? .13f : .18f + .049f*weight;
+            var view = game.ActiveCamera.transform;
+            roll = (Vector3.Dot(toward,view.right)<0 ? -1 : 1) * (drum ? 17 : 8);
+            onset = game.Clock.AudioElapsed;
+            voice.pitch = outcome==PuppetStrikeResult.Guarded ? 1.24f : outcome==PuppetStrikeResult.Air ? 1.09f : 1;
+            var clip = boss && outcome == PuppetStrikeResult.Air ? game.SwingAirSound : sound;
+            if (clip) voice.PlayOneShot(clip,outcome==PuppetStrikeResult.Air ? .09f : boss ? .36f : .27f);
+            if (outcome==PuppetStrikeResult.Hit && !boss)
+            {
+                if (!combatImpact) combatImpact = game.GetComponentInChildren<CombatImpactPresentation>();
+                if(combatImpact) combatImpact.IncomingImpulse((drum ? .51f : .25f)*weight,toward);
+            }
+            phaseLight.Contact(point,-toward,enemy.HeavyStrike,outcome==PuppetStrikeResult.Hit,
+                outcome==PuppetStrikeResult.Guarded,outcome!=PuppetStrikeResult.Air);
+            Draw(0);
+        }
+
+        // The puppet intercepted an incoming player strike. This is not a player Parry event,
+        // and must not use Resolve's outgoing-strike contact point on the player's body.
+        internal void GuardIncoming(Vector3 contact,Vector3 incoming)
+        {
+            if(!game || game.Clock==null || !game.HasStarted || !game.ActiveCamera ||
+                enemy==null || !enemy.IsAlive)return;
+            result=PuppetStrikeResult.Guarded;lightBreakAccent=false;incomingGuardAccent=true;
+            point=contact;
+            Vector3 direction=incoming.sqrMagnitude>.0001f?incoming.normalized:enemy.Root.forward;
+            float weight=Mathf.Clamp(height/1.65f,.55f,2.1f);
+            size=.50f*weight;life=.16f;
+            roll=(Vector3.Dot(direction,game.ActiveCamera.transform.right)<0?-1:1)*8;
+            onset=game.Clock.AudioElapsed;
+            voice.pitch=1.24f;
+            voice.PlayOneShot(sound,boss?.29f:.20f); // Existing Bell / Guarded timbre; no new clip.
+            phaseLight.Contact(point,-direction,false,false,true,true,.70f,false);
+            Draw(0);
+        }
+
+        void LateUpdate()
+        {
+            if (!game || game.Clock == null || game.Paused || !game.ActiveCamera) return;
+            phaseLight.Tick();
+            float age = (float)(game.Clock.AudioElapsed-onset);
+            if(lightBreakAccent)
+            {
+                float progress=enemy.PuppetMotion!=null?enemy.PuppetMotion.LightBreakProgress:-1;
+                if(enemy.IsAlive&&progress>=0&&progress<1)
+                { point=enemy.Root.position+Vector3.up*(height*.62f);Draw(progress); }
+                else { lightBreakAccent=false;onset=-100;stamp.enabled=false;phaseLight.ResetLights(); }
+            }
+            else if (age>=0 && age<life) Draw(age/life);
+            else stamp.enabled = false;
+            UpdateStrikeLimb();
+            var motion = enemy.PuppetMotion;
+            bool preparing=enemy.IsAlive&&enemy.Telegraphing&&!enemy.BossRushActive&&limb&&motion!=null;
+            bool incomingRush=enemy.IsAlive&&enemy.BossRushActive&&limb&&motion!=null&&game.TryBossRushGuardTime(enemy,out _);
+            if(incomingRush)
+            {
+                game.TryBossRushGuardTime(enemy,out double contactAt);
+                float remaining=(float)(contactAt-game.Clock.AudioElapsed);
+                phaseLight.Anticipation(limb.position,Mathf.Clamp01(1-remaining/(float)game.musicTrack.Interval(game.Clock.CurrentBeat)),true,false,remaining);
+            }
+            else if(preparing)phaseLight.Anticipation(limb.position,
+                Mathf.Clamp01(motion.SourceTime/Mathf.Max(.01f,motion.SelectedContactTime)),enemy.HeavyStrike,
+                game.AttackUnblockable(enemy),(float)(game.musicTrack.BeatTime(enemy.ResolveBeat)-game.Clock.AudioElapsed));
+            else phaseLight.ClearAnticipation();
+            // Native motion owns the arc; the existing samples become a short fading wake afterwards.
+            bool swinging = enemy.IsAlive && motion != null && (motion.State=="Windup" || motion.State=="Attack" || motion.State=="BossJumpAttack")
+                && !enemy.BossRushActive
+                && motion.SourceTime >= motion.SelectedContactTime-(boss ? .28f : .21f)
+                && motion.SourceTime <= motion.SelectedContactTime+.10f;
+            if (!swinging || !limb)
+            {
+                float remaining=1-Mathf.Clamp01((float)(game.Clock.AudioElapsed-lastSwingAt)/.12f);
+                if(remaining<=0){count=0;trail.positionCount=0;}
+                else SetTrailInk(remaining*.58f);
+                return;
+            }
+            lastSwingAt=game.Clock.AudioElapsed;SetTrailInk(1);
+            Vector3 tip = limb.position;
+            if (count>0 && (tip-samples[count-1]).sqrMagnitude<.000025f) return;
+            if (count>0 && Vector3.Distance(tip,samples[count-1])>height*.50f) count=0;
+            if(count==samples.Length) {System.Array.Copy(samples,1,samples,0,count-1); count--;}
+            samples[count++]=tip;
+            trail.positionCount=count;
+            for(int i=0;i<count;i++) trail.SetPosition(i,samples[i]);
+        }
+
+        void SetTrailInk(float alpha)
+        {
+            // HDR energy belongs to the material; LineRenderer's vertex colors remain normalized.
+            trailProperties.SetColor("_Tint",color);trail.SetPropertyBlock(trailProperties);
+            trail.startColor=new Color(1,1,1,0);trail.endColor=new Color(1,1,1,.8f*alpha);
+        }
+
+        internal Transform ContactLimb { get { UpdateStrikeLimb(); return limb; } }
+
+        void UpdateStrikeLimb()
+        {
+            var m=enemy.PuppetMotion;var a=m?m.modelAnimator:null;
+            if(a&&a.isHuman) limb=a.GetBoneTransform(!drum&&!boss&&m.SelectedStrikeSlot!=6?HumanBodyBones.RightFoot:HumanBodyBones.RightHand);
+        }
+
+        void Draw(float t)
+        {
+            if(result==PuppetStrikeResult.Air && (!game.HasCombatLineTo(enemy) || Vector3.ProjectOnPlane(enemy.Root.position-game.PlayerPosition,Vector3.up).sqrMagnitude>4.8f*4.8f))
+            {stamp.enabled=false;return;}
+            var view=game.ActiveCamera.transform;
+            var tint = incomingGuardAccent ? new Color(1.90f,1.68f,1.10f) : result==PuppetStrikeResult.Guarded ? new Color(1.47f,1.28f,.84f) : result==PuppetStrikeResult.Air ? new Color(.52f,.59f,.62f) : color;
+            tint.a=(1-t*t)*(result==PuppetStrikeResult.Air ? .52f : .99f);
+            var pose=stamp.transform;
+            pose.SetPositionAndRotation(point-view.forward*.04f,view.rotation*Quaternion.Euler(0,0,roll*(1-t*.6f)));
+            float grow=lightBreakAccent?Mathf.Clamp01(t/.58f):t;
+            float settle=lightBreakAccent?Mathf.Lerp(1,.18f,Mathf.SmoothStep(0,1,Mathf.InverseLerp(.58f,1,t))):1;
+            float visualSize=size*Mathf.Lerp(.62f,1.18f,1-(1-grow)*(1-grow))*settle;
+            if(boss)
+            {
+                // The launch may bring the follow camera right against a wall. The original
+                // boss contact card must stay a readable accent instead of covering the view.
+                float depth=Vector3.Dot(pose.position-view.position,view.forward);
+                if(depth<=game.ActiveCamera.nearClipPlane){stamp.enabled=false;return;}
+                float maxWorldSize=depth*Mathf.Tan(game.ActiveCamera.fieldOfView*Mathf.Deg2Rad*.5f)*.68f;
+                float parentScale=Mathf.Max(.001f,pose.parent.lossyScale.y);
+                visualSize=Mathf.Min(visualSize,maxWorldSize/parentScale);
+            }
+            pose.localScale=Vector3.one*visualSize;
+            properties.SetColor("_Tint",tint); properties.SetTexture("_MainTex",silhouette);
+            stamp.SetPropertyBlock(properties); stamp.enabled=true;
+        }
+
+        static AudioClip Percussion(string name, bool boss, bool drum)
+        {
+            const int rate=24000;
+            float seconds=boss ? .33f : drum ? .18f : .20f;
+            var data=new float[(int)(rate*seconds)];
+            var noise=new System.Random(311);
+            float previous=0;
+            for(int i=0;i<data.Length;i++)
+            {
+                float t=i/(float)rate, fresh=(float)noise.NextDouble()*2-1, hiss=fresh-previous;
+                previous=fresh;
+                float pitch=boss?64:drum?185:612;
+                float phase=Mathf.PI*2*pitch*t;
+                float core=boss ? Mathf.Sin(phase)+.30f*Mathf.Sin(phase*2.71f) :
+                    drum ? Mathf.Sin(phase)*.7f + .47f*hiss : .38f*Mathf.Sin(phase*2.38f)+.27f*Mathf.Sin(phase*3.13f)+.3f*hiss;
+                data[i]=.64f*core*Mathf.Exp(-t/seconds*6)*Mathf.Min(1,t*1500);
+            }
+            var clip=AudioClip.Create(name+"_Hit",data.Length,1,rate,false);
+            clip.SetData(data,0);return clip;
+        }
+
+        void OnGameEvent(string evt)
+        {
+            if(evt=="Restart") { lightBreakAccent=incomingGuardAccent=false;phaseLight.ResetLights();lastSwingAt=-100; onset=-100; count=0; stamp.enabled=false; trail.positionCount=0; voice.Stop(); }
+            else if(evt=="Paused") voice.Pause();
+            else if(evt=="Resumed") voice.UnPause();
+        }
+        void OnDisable() { lightBreakAccent=incomingGuardAccent=false;if(phaseLight)phaseLight.ResetLights(); if(stamp)stamp.enabled=false; if(trail)trail.positionCount=0; count=0; }
+        void OnDestroy()
+        {
+            if(game)game.GameplayEvent-=OnGameEvent;
+            if(mesh)Destroy(mesh); if(ink)Destroy(ink); if(sound)Destroy(sound);
+        }
+    }
+}

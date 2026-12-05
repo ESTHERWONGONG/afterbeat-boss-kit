@@ -1,0 +1,111 @@
+using System.Collections.Generic;
+using UnityEngine;
+namespace MidnightMusicRoom
+{
+ public sealed partial class FreeRhythmCombatController
+ {
+  bool bossClassEntranceSealed,bossClassLessonComplete;
+  double bossClassClearAt=-1;
+  BossClassEntrancePresentation bossClassPresentation;
+  BossHallSurveyPresentation bossHallSurvey;
+  [Min(4)] public float bossHallSurveyBeats=16;
+  double bossHallSurveyStartedAt,bossHallSurveyDuration;
+  public bool BossHallSurveyActive {get;private set;}
+  public float BossHallSurveyProgress=>BossHallSurveyActive?Mathf.Clamp01((float)((Clock.AudioElapsed-bossHallSurveyStartedAt)/bossHallSurveyDuration)):1;
+  public static Vector3 BossClassLessonSpawn=>new Vector3(54,-3.24f,53.4f);
+  public bool BossClassLessonActive=>HasStarted&&Section==ClockyardSection.Chapel&&!bossClassLessonComplete&&!BossHallSurveyActive;
+  public bool BossClassIntroActive {get;private set;}
+  public float BossClassIntroAge=>BossClassIntroActive?(float)(Clock.AudioElapsed-bossEntryStartedAt):0;
+  public FreeEnemy BossClassActor=>routeBoss;
+  public static Vector3 BossClassLanding=>new Vector3(61,-3.24f,53.4f);
+  bool BossClassSealEntrance(Vector3 p){if(Section>=ClockyardSection.Chapel&&p.x>50.16f)bossClassEntranceSealed=true;return bossClassEntranceSealed;}
+  void PrepareBossClassRun(bool startAtBossFall)
+  {
+   if(PrepareRoguelikeRun())return;
+   bool firstVisit=!firstDoorCheckpoint;
+   BossHallSurveyActive=BossClassIntroActive=false;
+   bossHallSurvey?.ResetPresentation();bossClassPresentation?.ResetPresentation();bossClassClearAt=-1;
+   enableTemporaryBossJump=false;GuidedLessonStage=4;teachingDropShown=true;
+   // This independent demo starts inside the hall. The full-length original project is untouched.
+   firstDoorCheckpoint=upperLandingCheckpoint=true;upperLandingPoint=BossClassLessonSpawn;
+   RestoreFirstDoorCheckpoint();bossClassEntranceSealed=true;chapelDoor?.Update(false,-1);entranceTutorial?.ClearFeedback();
+   if(startAtBossFall)return; // The armed wave lands when the menu's drop shot finishes.
+   if(!bossClassLessonComplete)
+   {
+    if(firstVisit)BeginBossHallSurvey();else SetupHallLesson();
+    return;
+   }
+   bossEntrySeen=BossEntryTransitionComplete=true;
+   encounter.PresentMappedWaveLanded(CrossGuardMotionClock.FromClock(Clock,localTime),localTime,BossClassLanding);
+   routeBoss.NextAttackBeat=Clock.CurrentBeat+4;
+  }
+  void BeginBossHallSurvey()
+  {
+   ClearRogueActors();RunDefeatedCount=0;
+   BossEntryTransitionActive=BossHallSurveyActive=true;BossEntryTransitionComplete=false;
+   bossHallSurveyStartedAt=bossEntryStartedAt=Clock.AudioElapsed;
+   bossHallSurveyDuration=System.Math.Max(.1,musicTrack.Interval(System.Math.Max(0,Clock.CurrentBeat))*bossHallSurveyBeats);
+   ClearEcho();CancelAttackPipeline();ClearGrooveIntent();requestedMove=Vector2.zero;
+   SetCameraAngles(90,18,true);GroundAnchor.position=PlayerPosition;CameraRig.SnapRoutePresentation();
+   if(!bossHallSurvey)bossHallSurvey=gameObject.AddComponent<BossHallSurveyPresentation>();
+   bossHallSurvey.Begin(this);UpdateScriptedCameraPriority();GameplayEvent?.Invoke("BossHallSurveyStarted");
+  }
+  void TickBossHallSurvey()
+  {
+   if(Paused||!BossHallSurveyActive||BossHallSurveyProgress<1)return;
+   bossHallSurvey.ResetPresentation();BossHallSurveyActive=BossEntryTransitionActive=false;
+   SetupHallLesson();UpdateScriptedCameraPriority();GameplayEvent?.Invoke("BossHallSurveyFinished");
+  }
+  void EnterBossClassHall()
+  {
+   ClearEcho();CancelAttackPipeline();ClearGrooveIntent();requestedMove=Vector2.zero;
+   firstDoorCheckpoint=upperLandingCheckpoint=true;upperLandingPoint=BossClassLessonSpawn;
+   RestoreFirstDoorCheckpoint();chapelDoor?.Update(false,-1);SetupHallLesson();
+   GameplayEvent?.Invoke("BossClassDoorEntered");
+  }
+  void SetupHallLesson()
+  {
+   Section=ClockyardSection.Chapel;bossClassEntranceSealed=true;bossEntrySeen=false;BossEntryTransitionComplete=true;
+   BossEntryTransitionActive=BossHallSurveyActive=BossClassIntroActive=false;bossClassClearAt=-1;
+   ResetGuidedLessons();GuidedLessonStage=3;teachingDropShown=true;lessonEnteredAt=Clock.AudioElapsed;
+   entranceTutorial?.Reset();RunDefeatedCount=0;
+   var slots=new List<Vector3?>();foreach(var e in enemies){bool chosen=e==tutorialLead;PrepareRouteActor(e,chosen,chosen?12:RouteEnemyHealth(e));slots.Add(chosen?new Vector3(56,-3.24f,53.4f):(Vector3?)null);}
+   encounter.SetMappedWave(new Bounds(new Vector3(53,-3.24f,53.4f),new Vector3(6,3,5)),ClockyardBossHallLayout.FightBounds,slots);
+   Teleport(body,upperLandingPoint+Vector3.up*body.skinWidth);facing=Vector3.right;PlayerRoot.rotation=Quaternion.LookRotation(facing);
+   SetCameraAngles(90,18,true);GroundAnchor.position=upperLandingPoint;CameraRig.ResetView(new MidnightMusicRoom.Core.Cell(1,0));CameraRig.SetOrbitAngles(90,18);CameraRig.SnapRoutePresentation();
+   encounter.TryStartMappedWave(CrossGuardMotionClock.FromClock(Clock,localTime));GameplayEvent?.Invoke("LessonCombat");
+  }
+  void TickBossClassSequence()
+  {
+   if(!BossClassLessonActive||Paused||Rules.Dead||Rules.Won||GuidedLessonStage<4||!ExitReady)return;
+   if(bossClassClearAt<0)bossClassClearAt=Clock.AudioElapsed;
+   if(Clock.AudioElapsed<bossClassClearAt+1.2)return;
+   bossClassLessonComplete=true;ClearEcho();CancelAttackPipeline();ClearGrooveIntent();requestedMove=Vector2.zero;
+   BeginBossClassEncounter();
+  }
+  void BeginBossClassEncounter(bool startAtFall=false)
+  {
+   ClearEcho();CancelAttackPipeline();ClearGrooveIntent();requestedMove=Vector2.zero;
+   if(!startAtFall)ArmMappedWave(true);
+   // The same actor is presented by the cinematic, then activated once without a second spawn/drop.
+   BossEntryTransitionActive=BossClassIntroActive=true;BossEntryTransitionComplete=false;
+   bossEntryStartedAt=Clock.AudioElapsed-(startAtFall?BossClassEntrancePresentation.FallStartSeconds:0);
+   bossEntryClosingAt=-100;BossEntryTransitionCount++;
+   Teleport(body,new Vector3(54,-3.24f,53.4f)+Vector3.up*body.skinWidth);facing=Vector3.right;PlayerRoot.rotation=Quaternion.LookRotation(facing);SetCameraAngles(90,18,true);
+   GroundAnchor.position=PlayerPosition;CameraRig.SnapRoutePresentation();
+   if(!bossClassPresentation)bossClassPresentation=gameObject.AddComponent<BossClassEntrancePresentation>();
+   bossClassPresentation.Begin(this);bossEntryStarted?.Invoke();GameplayEvent?.Invoke("BossEntryStarted");
+  }
+  public void PresentBossClassLanding(){audioSystem.KnockAt(BossClassLanding);}
+  void TickBossClassIntro()
+  {
+   if(!BossClassIntroActive||Paused)return;
+   if(BossClassIntroAge<BossClassEntrancePresentation.Duration)return;
+   bossClassPresentation.ResetPresentation();
+   BossClassIntroActive=BossEntryTransitionActive=false;BossEntryTransitionComplete=bossEntrySeen=true;
+   encounter.PresentMappedWaveLanded(CrossGuardMotionClock.FromClock(Clock,localTime),localTime,BossClassLanding);
+   routeBoss.NextAttackBeat=Clock.CurrentBeat+4;if(!roguelikeDemo)RunDefeatedCount=PreBossEnemyCount;
+   bossEntryFinished?.Invoke();GameplayEvent?.Invoke("BossEntryFinished");UpdateScriptedCameraPriority();
+  }
+ }
+}

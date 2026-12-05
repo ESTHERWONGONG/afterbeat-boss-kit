@@ -1,0 +1,15 @@
+AFTERBEAT ｜ 在新 Boss 上跑出第一轮砸地
+
+1　按引擎选包。Unity 6 导入 Unity6 文件夹里的 .unitypackage，团结 1.10.1 导入对应文件夹里的包，保持默认勾选。目标工程需要 URP。所有文件进入 Assets/AfterbeatBossKit。
+2　在 Hierarchy 选中新 Boss 的场景根节点，执行 Tools → AFTERBEAT → Bind selected Boss。它会查找子物体的 Animator、标为 Player 的对象和 MainCamera，相机上自动挂 AfterbeatBossCamera。若场景没有这些标签，在 Inspector 填 Target 和 Battle Camera，并把相机组件的 Boss 指回这个角色。
+3　角色脚底对齐地面，CharacterController 包住角色，模型朝本地 +Z。Floors 选地面层，Obstacles 选墙层，两个掩码都排除玩家和 Boss。勾 Open With Slam，把玩家摆在 Boss 正前方约 1.5 米，按 Play。先看脚下完整红圈，再看跃起、落地碎石、短震屏和收招。关闭 Open With Slam 即恢复按战况选起手。预览时同一 Boss 的移动、施法由 AfterbeatBoss 驱动。已有 AI 的项目可暂时关掉旧 Boss AI。
+4　接血量。Boss 组件的 On Player Damaged (int) 可以直接拖入玩家已有的扣血方法，选择 Dynamic int。玩家的武器命中这个 Boss 时，调用 AfterbeatBoss.ReceivePlayerHit。需要完美格挡、闪避无敌帧或砸地击退时，使用「玩家接线示例.cs.txt」。建议先打 3 下正面普通轻击，然后隔一下再打第 4 下，观察 Boss 架防和预告反击。
+
+动画怎么选
+• 有有效的 Humanoid Avatar、Animator Controller 为空，菜单会自动挂随包的控制器。它含原首领使用的砸地、轻击、蓄力重击、冲锋、待机、走路、受击、破韧和倒地动作。
+• 已有自己的控制器，可以在 Boss 组件填写对应的第一层状态名称。若想立即看原动作，选中角色再执行 Tools → AFTERBEAT → Use bundled Humanoid motions on selected Boss。可以用编辑器 Undo 撤回。角色位移由 CharacterController 驱动，自有控制器请关闭 Apply Root Motion。
+• Generic 骨架请使用自己的动作。在 Slam 填自己的状态名，再把 Slam Contact Normalized 对准双手或脚触地那一帧。暂无动作时，把一个只装模型的子物体拖入 Presentation Pivot，可以先看到升空、下落和镜头。原砸地素材的接触帧在 1.667 秒，全长约 3.7 秒。
+• 有自己的战斗相机时，AfterbeatBossCamera 挂在最终画面的 Camera 上，在跟随逻辑之后叠加。已有自定义震屏时也可读取 boss.Impact.CameraLocalPositionOffset 和 CameraLocalEulerOffset，由原相机系统统一应用。运动模糊需要 URP Camera 打开 Post Processing 且 Volume Mask 包含至少一个层。
+
+给接手工程的人
+请先用「Bind selected Boss」跑通开场砸地，再把你工程的受伤、闪避与格挡状态接到 IAfterbeatBossTarget，把武器命中发给 ReceivePlayerHit。第一次验收看三件事：红圈和砸地点重合，落地只扣一次血，0.3 秒的短震过后镜头恢复。完整接线和动作列表见「战斗与镜头接口.txt」。

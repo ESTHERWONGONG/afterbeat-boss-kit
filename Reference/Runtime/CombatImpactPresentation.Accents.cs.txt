@@ -1,0 +1,218 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+using Enemy = MidnightMusicRoom.FreeRhythmCombatController.FreeEnemy;
+
+namespace MidnightMusicRoom
+{
+    public sealed partial class CombatImpactPresentation
+    {
+        // Contact-only presentation. These rings never perform damage, overlap or timing queries.
+        sealed class AccentWave
+        {
+            public Transform root;
+            public MeshRenderer renderer;
+            public MaterialPropertyBlock tint = new MaterialPropertyBlock();
+            public double born = -100;
+            public Vector3 origin, direction;
+            public float life, reach, delay;
+            public Color color;
+            public bool crescendo;
+        }
+        readonly AccentWave[] accentWaves = new AccentWave[6];
+        Mesh accentRing;
+        int nextAccentWave;
+        public int CrescendoContactsPresented { get; private set; }
+        public float CrescendoWaveRadius { get; private set; }
+        public bool CrescendoWaveVisible { get; private set; }
+        public int PreciseDefencesPresented { get; private set; }
+        public int CounterContactsPresented { get; private set; }
+        public int BossPhaseAccentsPresented { get; private set; }
+        public int PlayerWallContactsPresented { get; private set; }
+        public float LastWallRadiusScale { get; private set; } = 1;
+        int observedBossLaunch;
+        bool bossWallArmed;
+
+        double phaseBellAt = -1;
+        Transform phaseBells;
+        Quaternion bellRest;
+        bool bellStruck;
+
+        void TickPhaseBell()
+        {
+            if (phaseBellAt < 0) return;
+            float age = (float)(game.Clock.AudioElapsed - phaseBellAt);
+            if (age < 0) return;
+            if (!bellStruck) { accent.PlayOneShot(cadence,.23f); bellStruck=true; }
+            if (phaseBells)
+                phaseBells.localRotation = bellRest * Quaternion.Euler(0,0,5 * Mathf.Sin(age*13) * Mathf.Exp(-age*3));
+            if (age >= 1.5f) ResetPhaseBell();
+        }
+
+        void ResetPhaseBell()
+        {
+            if (phaseBells) phaseBells.localRotation=bellRest;
+            phaseBells=null;phaseBellAt=-1;bellStruck=false;
+        }
+
+        void PresentBossPhaseAccent()
+        {
+            var boss=game.PerformanceRecipient;
+            if(boss==null||!boss.Root)return;
+            BossPhaseAccentsPresented++;
+            ResetPhaseBell();
+            var bells = GameObject.Find("Boss_ThreeBells_Suspended");
+            if (bells) { phaseBells=bells.transform; bellRest=phaseBells.localRotation; }
+            phaseBellAt=game.musicTrack.BeatTime(game.Clock.CurrentBeat+1);
+            var foot=boss.Root.position+Vector3.up*.06f;
+            Wave(foot,Vector3.zero,2.1f,.78f,0,new Color(1.62f,1.34f,.77f,.55f));
+            Wave(foot+Vector3.up*.015f,Vector3.zero,1.65f,.64f,.16f,new Color(1.85f,1.70f,1.2f,.46f));
+            Emit(foot+Vector3.up*1.1f,Vector3.up,.8f,.4f,MainGold,guardEcho);
+            accent.PlayOneShot(drum,.16f);accent.PlayOneShot(brass,.10f);
+            Kick(.45f,Vector3.up,.23f);
+        }
+
+        void TickPlayerWallAccent()
+        {
+            if(observedBossLaunch!=game.BossPlayerLaunchCount)
+            {observedBossLaunch=game.BossPlayerLaunchCount;bossWallArmed=true;}
+            var launch=game.PlayerBossLaunch;
+            if(!bossWallArmed||launch==null)return;
+            // Read the existing CharacterController side collision; no second launch or wall test.
+            if(launch.WallBlocked)
+            {
+                bossWallArmed=false;PlayerWallContactsPresented++;
+                PresentWallAccent(game.PlayerPosition+Vector3.up*.8f+launch.Direction*.22f,-launch.Direction);
+            }
+            else if(!launch.Active)bossWallArmed=false;
+        }
+
+        void PresentWallAccent(Vector3 point,Vector3 normal)
+        {
+            // A wall can push the follow camera very close to the impact. Cap only these
+            // visual radii, so a near-camera collision cannot fill the screen with sparks.
+            float scale=1;
+            var camera=game.ActiveCamera;
+            if(camera)
+            {
+                float depth=Vector3.Dot(point-camera.transform.position,camera.transform.forward);
+                scale=depth<=camera.nearClipPlane?0:Mathf.Min(1,depth*Mathf.Tan(camera.fieldOfView*Mathf.Deg2Rad*.5f)*.36f/1.14f);
+            }
+            LastWallRadiusScale=scale;
+            if(scale>0)
+            {
+                Emit(point,normal,.76f*scale,.28f,new Color(1.42f,1.18f,.77f,.85f),guardEcho);
+                Emit(point,normal,.82f*scale,.23f,ContactGlint,directionalSparks);
+                Emit(point+Vector3.up*(.14f*scale),Vector3.up,.48f*scale,.35f,new Color(.71f,.67f,.58f,.52f),cymbalShape,.8f,true);
+            }
+            accent.PlayOneShot(wood,.34f);accent.PlayOneShot(drum,.16f);
+            Kick(.95f,normal,.23f);
+        }
+
+        void PrepareAccentWaves()
+        {
+            const int segments=72;
+            var v=new Vector3[(segments+1)*2];var c=new Color[v.Length];
+            var uv=new Vector2[v.Length];var t=new int[segments*6];
+            for(int i=0;i<=segments;i++)
+            {
+                float a=i*2*Mathf.PI/segments;
+                var d=new Vector3(Mathf.Cos(a),0,Mathf.Sin(a));
+                v[i*2]=d*.93f;v[i*2+1]=d;
+                c[i*2]=new Color(1,1,1,.12f);c[i*2+1]=Color.white;
+                uv[i*2]=new Vector2(0,i/(float)segments);uv[i*2+1]=new Vector2(1,i/(float)segments);
+                if(i==segments)continue;
+                int k=i*6,n=i*2;t[k]=n;t[k+1]=n+2;t[k+2]=n+1;
+                t[k+3]=n+1;t[k+4]=n+2;t[k+5]=n+3;
+            }
+            accentRing=new Mesh{name="Crescendo_ContactWave",vertices=v,colors=c,uv=uv,triangles=t};
+            accentRing.RecalculateBounds();
+            for(int i=0;i<accentWaves.Length;i++)
+            {
+                var o=new GameObject("ContactAccentWave_"+i);o.transform.SetParent(transform,false);
+                o.AddComponent<MeshFilter>().sharedMesh=accentRing;
+                var r=o.AddComponent<MeshRenderer>();r.sharedMaterial=ink;
+                r.shadowCastingMode=ShadowCastingMode.Off;r.receiveShadows=false;r.enabled=false;
+                accentWaves[i]=new AccentWave{root=o.transform,renderer=r};
+            }
+        }
+
+        void PresentContactAccent(Enemy enemy,Vector3 point,Vector3 direction,bool fourth,bool counter)
+        {
+            if(counter)
+            {
+                CounterContactsPresented++;
+                Emit(point,direction,.72f,.25f,new Color(1.70f,1.95f,2.1f,.92f),guardEcho);
+                Emit(point,direction,.70f,.16f,ContactGlint,directionalSparks);
+                Kick(1.02f,direction,.18f);
+                accent.PlayOneShot(brass,.11f);
+            }
+            if(!fourth)return;
+            CrescendoContactsPresented++;
+            // Root y is the actual grounded target surface; never stamp a ring at world y=0.
+            var floor=new Vector3(point.x,enemy?.Root?enemy.Root.position.y+.055f:point.y,point.z);
+            Wave(floor,direction,1.65f,.43f,0,new Color(1.95f,1.25f,.37f,.85f),true);
+            Wave(floor+Vector3.up*.018f,direction,1.30f,.36f,.055f,new Color(2.35f,1.78f,.75f,.60f),true);
+            Emit(point,direction,1.05f,.22f,ContactGlint,directionalSparks,1.12f);
+            Kick(1.40f,direction,.23f);
+        }
+
+        void PresentDefenceAccent(string kind)
+        {
+            if(kind!="PerfectParry"&&kind!="PerfectDodge"&&kind!="PoiseBroken")return;
+            var enemy=game.PerformanceRecipient;
+            Vector3 point=game.PlayerPosition+Vector3.up*.9f+game.PlayerFacing*.22f;
+            if(kind=="PoiseBroken")
+            {
+                if(enemy?.Root)point=enemy.Root.position+Vector3.up*(enemy.Body?enemy.Body.height*.8f:1);
+                Emit(point,-game.PlayerFacing,.62f,.29f,ContactGlint,cymbalShape);
+                return;
+            }
+            PreciseDefencesPresented++;
+            bool guard=kind=="PerfectParry";
+            var tint=guard?new Color(2.0f,1.73f,.95f,1):new Color(.52f,.92f,1.40f,.67f);
+            Emit(point,game.PlayerFacing,guard?.68f:.38f,guard?.24f:.18f,tint,guardEcho);
+            if(guard)
+            {
+                Emit(point,-game.PlayerFacing,.69f,.16f,ContactGlint,directionalSparks);
+                Kick(.78f,-game.PlayerFacing,.17f);accent.PlayOneShot(brass,.16f);
+            }
+            else accent.PlayOneShot(cadence,.09f);
+        }
+
+        void Wave(Vector3 point,Vector3 direction,float reach,float life,float delay,Color color,bool crescendo=false)
+        {
+            var w=accentWaves[nextAccentWave++%accentWaves.Length];
+            w.origin=point;w.direction=Vector3.ProjectOnPlane(direction,Vector3.up).normalized;
+            w.born=game.Clock.AudioElapsed;w.reach=reach;w.life=life;w.delay=delay;w.color=color;
+            w.crescendo=crescendo;
+        }
+
+        void TickAccentWaves(bool playing)
+        {
+            CrescendoWaveVisible=false;CrescendoWaveRadius=0;
+            foreach(var w in accentWaves)
+            {
+                if(w==null)continue;
+                float age=(float)(game.Clock.AudioElapsed-w.born)-w.delay;
+                w.renderer.enabled=playing&&age>=0&&age<w.life;
+                if(!w.renderer.enabled)continue;
+                float u=age/w.life,ease=1-Mathf.Pow(1-u,3),radius=Mathf.Lerp(.18f,w.reach,ease);
+                w.root.position=w.origin+w.direction*(ease*.23f);
+                w.root.localScale=Vector3.one*radius;
+                var color=w.color;color.a*=1-Mathf.SmoothStep(.12f,1,u);
+                w.tint.SetColor("_Tint",color);w.renderer.SetPropertyBlock(w.tint);
+                if(w.crescendo){CrescendoWaveVisible=true;CrescendoWaveRadius=Mathf.Max(CrescendoWaveRadius,radius);}
+            }
+        }
+
+        void ResetAccentWaves()
+        {
+            CrescendoContactsPresented=0;CrescendoWaveVisible=false;CrescendoWaveRadius=0;
+            ResetPhaseBell();
+            PreciseDefencesPresented=CounterContactsPresented=0;
+            BossPhaseAccentsPresented=PlayerWallContactsPresented=observedBossLaunch=0;bossWallArmed=false;
+            foreach(var w in accentWaves)if(w!=null){w.born=-100;w.renderer.enabled=false;}
+        }
+        void DisposeAccentWaves(){if(accentRing)Destroy(accentRing);}
+    }
+}

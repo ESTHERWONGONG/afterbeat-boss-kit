@@ -1,0 +1,556 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using MidnightMusicRoom.Core;
+
+namespace MidnightMusicRoom
+{
+    public sealed partial class FreeRhythmCombatController
+    {
+        [Header("Boss cadence — beats on the existing music clock")]
+        [Range(40,240)] public int bossMaxHealth=96;
+        [Min(8)] public int bossRepositionCooldownBeats=8;
+        [Range(.8f,1.1f)] public float bossVisualScale=.9f;
+        [Min(4)] public int bossRushCooldownBeats=18, bossSlamCooldownBeats=22;
+        [Min(4)] public int bossMajorSpacingBeats=10;
+        [Range(2,4)] public float bossMajorRecoveryBeats=3;
+
+        enum BossMove { None, Light, Heavy, Rush, Slam }
+        enum BossAttackEndReason { None, Hit, Miss, Blocked, PerfectParry, PerfectDodge, Interrupted, Dodged }
+        sealed partial class BossCadenceState
+        {
+            public BossMove Move, Last, Previous;
+            public int Serial, RushReadyBeat, SlamReadyBeat, MajorReadyBeat, IdleDecisions;
+            public int OrdinarySinceMajor, MotifStep;
+            public double RecoveryUntil, ObserveUntil;
+            public bool Pending, Followup, IsFollowup;
+            public BossMove LastMajor;
+            public int CompletedPhrases, RepositionReadyBeat;
+            public bool MajorOffer, PhraseFinished, RepositionQueued, Repositioning, Retreat;
+            public Vector3 StepDirection, StepOrigin;
+            public float StepRemaining, StepLength;
+            public double StepStartsAt, PhaseCueAt = -100, WallBrakeAt = -100;
+            public double StepDeadline;
+            public int PressureHits, PressureResponses, PressureStepReadyBeat;
+            public bool PressureRetreat, PhaseOpenerPending, ParriedLeft;
+            public int MissedFinisherSerial = -1;
+            public double BraceUntil, HoldDistanceUntil;
+            public double LastPressureAt=-1000;
+            public bool EscapeQueued;
+            public int EndSerial, RecoverySettlements;
+            public BossAttackEndReason EndReason, RushResult;
+            public double ContactAt, EndedAt, CounterProtectedUntil=-1000, RepositionProbeAt;
+            public float ContactLocalTime;
+            public bool ReassessAfterCounter, ClosingDistance;
+            public double DisengagedAt=-1;
+            public bool Guarding, RiposteQueued, RiposteActive;
+            public double GuardStartedAt, GuardUntil, RiposteExpiresAt;
+            public int GuardReadyBeat, GuardCount, GuardLastPhrase=-1, GuardPressure;
+            public double GuardPressureAt=-1000, GuardCaughtAt=-1000;
+            // A rush may offer exactly one ordinary follow-up. The ordinary strike never inherits native rush protection.
+            public bool RushFollowupPending, RushFollowupActive, RushComboRecoveryDue;
+            public BossMove RushFollowupMove;
+            public double RushFollowupReadyAt, RushFollowupExpiresAt, RushComboRecoverySeconds;
+            public bool RushContactPending,RushContactWall;
+            public double RushContactAt=-1000,RushGuardInputAt=-1000;
+            public int RushContactBeat=-1,RushGuardSerial=-1;
+        }
+        readonly Dictionary<FreeEnemy,BossCadenceState> bossCadence=new Dictionary<FreeEnemy,BossCadenceState>();
+        BossCadenceState BossCadence(FreeEnemy enemy)
+        {
+            if(!bossCadence.TryGetValue(enemy,out var state))
+                bossCadence.Add(enemy,state=new BossCadenceState());
+            return state;
+        }
+
+        public string BossSelectedMove(FreeEnemy enemy)=>BossCadence(enemy).Move.ToString();
+        public double BossRecoveryRemaining(FreeEnemy enemy) => enemy!=null && bossCadence.TryGetValue(enemy,out var state)
+            ? Math.Max(0,state.RecoveryUntil-Clock.AudioElapsed) : 0;
+
+        bool BossDecisionLocked(FreeEnemy enemy,int beat)
+        {
+            var state=BossCadence(enemy);
+            if(airOwner==enemy)return HoldBossDecision(state,"air-volley");
+            if(enemy.BossRushActive || enemy.Slam.Active)return HoldBossDecision(state,"committed-major");
+            RefreshBossRushFollowup(enemy,state);
+            // An interrupted ordinary tell still has a recovery; damage/poise rules decide the interruption.
+            if(state.Pending && !enemy.Telegraphing)
+                {
+                if(state.Move==BossMove.Rush||state.Move==BossMove.Slam)BeginBossRecovery(enemy,true,BossAttackEndReason.Interrupted);
+                else FinishBossOrdinaryAttack(enemy,BossAttackEndReason.Interrupted);
+            }
+            if(Clock.AudioElapsed<state.CounterProtectedUntil)return HoldBossDecision(state,"counter-protection");
+            if(BossRecoveryRemaining(enemy)>0)return HoldBossDecision(state,"recovery");
+            if(Clock.AudioElapsed<state.ObserveUntil)return HoldBossDecision(state,"observing");
+            if(state.RushFollowupPending && Clock.AudioElapsed<state.RushFollowupReadyAt)return HoldBossDecision(state,"rush-braking");
+            if(enemy.Telegraphing)return HoldBossDecision(state,"committed-tell");
+            RefreshBossDefense(enemy,state);
+            if(state.Guarding)return HoldBossDecision(state,"guarding");
+            RefreshBossReorganization(enemy,state);
+            TryStartBossReposition(enemy,state);
+            if(airOwner==enemy)return HoldBossDecision(state,"air-volley");
+            if(state.Repositioning)return HoldBossDecision(state,"repositioning");
+            if(state.Guarding)return HoldBossDecision(state,"guarding");
+            if(localTime<enemy.StaggerUntil)return HoldBossDecision(state,"stagger");
+            if(beat<enemy.NextAttackBeat)return HoldBossDecision(state,"next-attack-beat");
+            return false;
+        }
+
+        bool SelectBossAttack(FreeEnemy enemy,int beat)
+        {
+            var s=BossCadence(enemy);
+            float distance=Vector3.Distance(PlayerPosition,enemy.Root.position);
+            Vector3 toward=Vector3.ProjectOnPlane(PlayerPosition-enemy.Root.position,Vector3.up);
+            // Locomotion turns first. A new attack may not snap the body through a flanking player.
+            if(toward.sqrMagnitude>.001f && Vector3.Dot(enemy.Root.forward,toward.normalized)<.7071068f)
+            { HoldBossDecision(s,"turn-to-player");return false; }
+            // A segment is committed only after a fresh range/facing check. A player's
+            // earned counter, a poise break or a real disengagement can interrupt a phrase.
+            RefreshBossDefense(enemy,s);
+            bool rushTail=s.RushFollowupPending;
+            bool riposte=!rushTail && s.RiposteQueued;
+            if(rushTail || riposte)s.RushDecision=s.SlamDecision=rushTail?"rush-followup":"riposte";
+            // Honor an already-earned riposte; otherwise a ready major precedes raising a new guard.
+            BossMove choice=rushTail?s.RushFollowupMove:riposte?BossMove.Light:SelectBossMajor(enemy,s,beat,distance);
+            if(rushTail)
+            {
+                // Validate at commitment, using the current player position, never the launch-time target.
+                if(Clock.AudioElapsed<s.RushFollowupReadyAt || !BossRushFollowupInRange(enemy,s))
+                { CancelBossRushFollowup(enemy,s);return false; }
+                s.RushFollowupPending=false;s.RushFollowupActive=true;
+                s.PhraseFinished=true;s.RepositionQueued=s.EscapeQueued=false;
+                GameplayEvent?.Invoke("BossRushFollowupStarted");
+            }
+            if(choice==BossMove.None && s.MotifStep==0 && TryBeginBossGuard(enemy,beat))
+            {s.DecisionReason="raise-guard";return false;}
+            if(riposte)
+            {
+                s.RiposteQueued=false;s.MotifStep=0;s.PhraseFinished=true;
+                s.RepositionQueued=false;s.EscapeQueued=false;
+                GameplayEvent?.Invoke("BossRiposteStarted");
+            }
+            if(choice==BossMove.None)choice=NextBossOrdinary(enemy,s,beat,distance);
+            else s.DecisionReason=rushTail?"rush-followup":riposte?"guard-riposte":"commit-major";
+            s.IsFollowup=rushTail || s.MotifStep>1;s.Followup=false;
+            if(choice==BossMove.None)
+            {
+                s.IdleDecisions++;
+                s.ObserveUntil=Clock.AudioElapsed+musicTrack.Interval(beat)*.5;
+                enemy.NextAttackBeat=Math.Max(enemy.NextAttackBeat,beat+1);
+                return false;
+            }
+            s.IdleDecisions=0;s.DisengagedAt=-1;s.HoldDistanceUntil=0;s.Serial++;s.Move=choice;s.Pending=true;s.RushResult=BossAttackEndReason.None;
+            if(choice==BossMove.Rush || choice==BossMove.Slam){s.MajorOffer=false;s.PhraseFinished=true;}
+            s.Previous=s.Last;s.Last=choice;
+            enemy.PhraseStep=choice==BossMove.Rush?0:choice==BossMove.Heavy?1:choice==BossMove.Slam?2:3;
+            // A light/charged strike uses the existing clips, shapes and defense rules.
+            enemy.HeavyStrike=choice==BossMove.Heavy||choice==BossMove.Slam;
+            return true;
+        }
+
+        void CompleteBossPhrase(BossCadenceState state)
+        {
+            state.MotifStep=0;state.CompletedPhrases++;state.PhraseFinished=false;
+            state.MajorOffer=true;state.RepositionQueued=true;
+        }
+
+        int BossStrikeWindup(FreeEnemy enemy)
+        {
+            var s=BossCadence(enemy);
+            if(s.Move==BossMove.Light)return 1;
+            // Keep the learned two-beat charged cue in both phases; phase two adds a light strike instead.
+            return 2;
+        }
+
+        void BeginBossOrdinaryTiming(FreeEnemy enemy)
+        {
+            var s=BossCadence(enemy);
+            s.ContactAt=SongAt(enemy.ResolveBeat);
+            s.ContactLocalTime=localTime+(float)(s.ContactAt-Clock.AudioElapsed);
+        }
+
+        void FinishBossOrdinaryAttack(FreeEnemy enemy,BossAttackEndReason reason)
+        {
+            var s=BossCadence(enemy);
+            if(!s.Pending || s.Move==BossMove.Rush || s.Move==BossMove.Slam)return;
+            if(s.RushFollowupActive)
+            { FinishBossRushFollowup(enemy,s,reason);return; }
+            bool interrupted=reason==BossAttackEndReason.Interrupted;
+            if(s.RiposteActive)
+            {
+                s.RiposteActive=false;
+                double start=interrupted?Clock.AudioElapsed:Math.Min(Clock.AudioElapsed,s.ContactAt);
+                double tail=enemy.PuppetMotion!=null?Math.Max(0,enemy.PuppetMotion.SelectedEndTime-enemy.PuppetMotion.SelectedContactTime):0;
+                s.RecoveryUntil=Math.Max(s.RecoveryUntil,start+Math.Max(tail,musicTrack.Interval(Clock.CurrentBeat)*1.5));
+                s.OrdinarySinceMajor++;RecordBossAttackEnd(s,reason);s.Pending=false;s.RepositionQueued=true;
+                enemy.PhraseStep=3;enemy.NextAttackBeat=Math.Max(enemy.NextAttackBeat,Clock.CurrentBeat+1);
+                GameplayEvent?.Invoke("BossRecoveryStarted");return;
+            }
+            s.Followup=false;
+            if(interrupted)
+            {
+                s.MotifStep=0;s.PhraseFinished=false;s.RepositionQueued=true;
+            }
+            s.OrdinarySinceMajor++;
+            // Never truncate the bound clip. A completed ordinary phrase yields 1.5 beats; majors keep their full recovery.
+            if (s.PhraseFinished && reason == BossAttackEndReason.Miss) s.MissedFinisherSerial = s.Serial;
+            double beats=interrupted || s.PhraseFinished?1.5:.75;
+            if(s.PhraseFinished)CompleteBossPhrase(s);
+            if(reason==BossAttackEndReason.Miss && Vector3.Distance(PlayerPosition,enemy.Root.position)<2.15f)
+                s.RepositionQueued=true; // A close whiff may sidestep after recovery; far whiffs instead pursue.
+            double nativeTail=enemy.PuppetMotion!=null?Math.Max(0,enemy.PuppetMotion.SelectedEndTime-enemy.PuppetMotion.SelectedContactTime):0;
+            // Late E acceptance overlaps the already-running native tail, rather than adding a new tail.
+            double recoveryStart=interrupted?Clock.AudioElapsed:Math.Min(Clock.AudioElapsed,s.ContactAt);
+            s.RecoveryUntil=Math.Max(s.RecoveryUntil,recoveryStart+Math.Max(nativeTail,musicTrack.Interval(Clock.CurrentBeat)*beats));
+            RecordBossAttackEnd(s,reason);
+            s.Pending=false;enemy.PhraseStep=3;
+            enemy.NextAttackBeat=Math.Max(enemy.NextAttackBeat,Clock.CurrentBeat+1);
+            // Insert a full beat before the next tell. The hitbox, native contact and
+            // original warning duration do not exist until that later attack commits.
+            if(!interrupted && s.MotifStep>0 && NextLinkDelayed(s))
+                s.PhraseNotBeforeBeat=Clock.CurrentBeat+2;
+            GameplayEvent?.Invoke("BossRecoveryStarted");
+        }
+
+        void BeginBossRecovery(FreeEnemy enemy,bool major,BossAttackEndReason reason,double recoveryAt=-1,int endBeat=-1)
+        {
+            var s=BossCadence(enemy);int beat=endBeat>=0?endBeat:Clock.CurrentBeat;bool phase2=BossPhase(enemy)==2;
+            if(!s.Pending)return;
+            if(recoveryAt<0)recoveryAt=Clock.AudioElapsed;
+            RecordBossAttackEnd(s,reason);
+            double beats=Math.Max(2, bossMajorRecoveryBeats-(phase2?.5:0));
+            // Start at actual contact/end of travel, not the previous integer beat.
+            s.RecoveryUntil=Math.Max(s.RecoveryUntil,recoveryAt+musicTrack.Interval(beat)*beats);
+            if(enemy.Slam.Active)s.RecoveryUntil=Math.Max(s.RecoveryUntil,enemy.Slam.EndTime);
+            if(major)RecordBossMajorCooldown(enemy,s,s.Move,beat);
+            s.Pending=false;
+            enemy.NextAttackBeat=Math.Max(enemy.NextAttackBeat,beat+1);
+            GameplayEvent?.Invoke("BossRecoveryStarted");
+        }
+
+        void RecordBossMajorCooldown(FreeEnemy enemy,BossCadenceState s,BossMove move,int endBeat=-1)
+        {
+            int beat=endBeat>=0?endBeat:Clock.CurrentBeat;bool phase2=BossPhase(enemy)==2;
+            s.OrdinarySinceMajor=0;s.Followup=false;s.MotifStep=0;s.PhraseFinished=false;
+            s.LastMajor=move;s.MajorOffer=false;s.RepositionQueued=true;
+            s.MajorReadyBeat=beat+Math.Max(4,bossMajorSpacingBeats-(phase2?2:0))+UnityEngine.Random.Range(0,4);
+            if(move==BossMove.Rush)s.RushReadyBeat=beat+Math.Max(4,bossRushCooldownBeats-(phase2?2:0));
+            if(move==BossMove.Slam)s.SlamReadyBeat=beat+Math.Max(4,bossSlamCooldownBeats-(phase2?4:0));
+        }
+
+        void RecordBossAttackEnd(BossCadenceState s,BossAttackEndReason reason)
+        {
+            s.EndSerial=s.Serial;s.EndReason=reason;s.EndedAt=Clock.AudioElapsed;s.RecoverySettlements++;
+            if(reason==BossAttackEndReason.Blocked || reason==BossAttackEndReason.PerfectParry)
+            {s.GuardStreak=Math.Min(4,s.GuardStreak+1);s.LastGuardAt=s.EndedAt;}
+            else if((s.Move==BossMove.Light || s.Move==BossMove.Rush) && reason!=BossAttackEndReason.Interrupted)
+                s.GuardStreak=0; // A red attack cannot disprove a pattern of successful guards.
+        }
+
+        void EndInterruptedBossAttack(FreeEnemy enemy)
+        {
+            if(enemy.IsBoss && !enemy.Telegraphing && !enemy.Slam.Active && !enemy.BossRushActive)
+            {
+                CancelBossRushFollowup(enemy,BossCadence(enemy));
+                FinishBossOrdinaryAttack(enemy,BossAttackEndReason.Interrupted);
+            }
+        }
+
+        void ProtectBossCounterWindow(FreeEnemy enemy,double expires)
+        {
+            var s=BossCadence(enemy);
+            CancelBossDefense(enemy);
+            s.RecoveryUntil=Math.Max(s.RecoveryUntil,expires);
+            s.CounterProtectedUntil=Math.Max(s.CounterProtectedUntil,expires);s.ReassessAfterCounter=true;
+            CancelBossRushFollowup(enemy,s);
+            // FinishBossOrdinaryAttack still owns this strike's phrase accounting after this callback.
+            // Keep its progress/finished flag and an earned major offer while cancelling voluntary escape.
+            s.Followup=false;
+            CancelBossPressureStep(enemy,s);
+            s.Repositioning=s.RepositionQueued=false;s.StepRemaining=0;
+            s.EscapeQueued=false;s.PressureHits=s.GuardPressure=0;enemy.PuppetMotion?.SetDuelLocomotion(false,false);
+            // Do not cancel a committed rush/slam. Its native finish remains protected.
+        }
+
+        void CancelBossPressureStep(FreeEnemy enemy,BossCadenceState s)
+        {
+            if(s.PressureRetreat)
+            {
+                s.PressureRetreat=false;s.Repositioning=false;s.StepRemaining=0;
+                enemy.PuppetMotion?.SetDuelLocomotion(false,false);
+            }
+            s.HoldDistanceUntil=0;
+            // Expire the brace without awarding another one to the same uninterrupted string.
+            s.BraceUntil=Math.Min(s.BraceUntil,Clock.AudioElapsed);
+        }
+
+        // Repeated ordinary hits may provoke an escape, but never erase an earned recovery or poise break.
+        bool BraceBossForEscape(FreeEnemy enemy,RhythmAttackPlan plan,bool poiseBroken,bool fourth,bool counter)
+        {
+            if(!enemy.IsBoss)return false;
+            var s=BossCadence(enemy);
+            if(airOwner==enemy)
+            {
+                if(!enemy.IsAlive || poiseBroken || fourth || counter || plan.Perfect || plan.Kind==RhythmAttackKind.Heavy)
+                {EndAirVolley(false);return false;}
+                return true;
+            }
+            if(!enemy.IsAlive){CancelBossPressureStep(enemy,s);return false;}
+            RecordAirPressure(s,plan);
+            if(!s.Pending && (poiseBroken || fourth || counter))
+            {s.MotifStep=0;s.PhraseFinished=false;}
+            if(poiseBroken || fourth || counter || plan.Perfect || plan.Finisher || plan.Kind==RhythmAttackKind.Heavy)
+                CancelBossPressureStep(enemy,s);
+            if(poiseBroken || fourth || counter || (plan.Kind!=RhythmAttackKind.Light && plan.Perfect))
+            { s.PressureHits=0;s.EscapeQueued=false;return false; }
+            double now=Clock.AudioElapsed;
+            if(now<s.CounterProtectedUntil || plan.Variant==RhythmAttackVariant.PursuitKick)return false;
+            bool attacking=enemy.Telegraphing || enemy.Slam.Active || enemy.BossRushActive;
+            if(plan.Kind!=RhythmAttackKind.Light)
+            {
+                // A second ordinary heavy can still request the original short disengagement.
+                if(!attacking && now-s.LastPressureAt<=musicTrack.Interval(Clock.CurrentBeat)*2 && Clock.CurrentBeat>=s.RepositionReadyBeat)
+                    s.EscapeQueued=true;
+                s.PressureHits=0;s.LastPressureAt=now;s.BraceUntil=0;
+                return false;
+            }
+            if(s.Repositioning)
+                return s.Retreat && !plan.Perfect;
+            if(s.PressureHits==0 || now-s.LastPressureAt>musicTrack.Interval(Clock.CurrentBeat)*2)
+            { s.PressureHits=0;s.BraceUntil=0; }
+            s.PressureHits++;s.LastPressureAt=now;
+            if(attacking)return false;
+            // O-O-O tags its third light as a phrase finisher. Count the hit while preserving its full reaction.
+            if(!plan.Perfect && !plan.Finisher && s.PressureHits>=3 && s.BraceUntil==0 && BossRecoveryRemaining(enemy)<=0 &&
+                !enemy.UppercutReaction && enemy.StaggerUntil-localTime<=.31f &&
+                (Clock.CurrentBeat>=s.PressureStepReadyBeat || (bossDefenseEnabled && Clock.CurrentBeat>=s.GuardReadyBeat)))
+                s.BraceUntil=now+.40;
+            // Bounded opportunity to finish the preceding ordinary flinch. Repeated hits
+            // cannot extend this time or cancel an earned recovery or Perfect hit reaction.
+            return s.PressureHits>3 && !plan.Perfect && !plan.Finisher && now<s.BraceUntil;
+        }
+
+        // Repeated ordinary P still deals damage and moves the body, but does not restart the same
+        // complete native uppercut reaction forever. Precision/poise/counter/fourth retain full reactions.
+        bool PreserveBossHeavyRecovery(FreeEnemy enemy,RhythmAttackPlan plan,bool poiseBroken,bool fourth,bool counter)
+        {
+            return enemy.IsBoss && enemy.IsAlive && plan.Kind==RhythmAttackKind.Heavy &&
+                !plan.Perfect && !poiseBroken && !fourth && !counter && enemy.UppercutReaction &&
+                enemy.PuppetMotion!=null && localTime-enemy.HurtAt<enemy.PuppetMotion.HeavyHitDuration;
+        }
+
+        void RefreshBossReorganization(FreeEnemy enemy,BossCadenceState s)
+        {
+            if(!s.ReassessAfterCounter || Clock.AudioElapsed<s.CounterProtectedUntil || !BossCanReposition(enemy))return;
+            s.ReassessAfterCounter=false;s.Repositioning=false;s.StepRemaining=0;
+            float distance=Vector3.ProjectOnPlane(PlayerPosition-enemy.Root.position,Vector3.up).magnitude;
+            s.RepositionQueued=distance<2.4f;s.EscapeQueued=distance<1.3f;
+            s.ClosingDistance=distance>2.15f; // Re-evaluate current space; never replay an old direction.
+            GameplayEvent?.Invoke("BossCounterProtectionFinished");
+        }
+
+        void RefreshBossDisengagement(FreeEnemy enemy,BossCadenceState s,float distance)
+        {
+            // Time only genuine free pursuit, not a player's earned stagger/counter/recovery.
+            if(s.Pending || s.Repositioning || s.RushFollowupPending)
+            { s.DisengagedAt=-1;return; }
+            // An unfinished phrase can only resume when its next real strike is in range.
+            // Two continuous beats outside that reach distinguish disengagement from brief footwork.
+            float reach=s.MotifStep>0 ? BossOrdinaryReach(OrdinaryScore(s.ChosenPhrase)[s.MotifStep]) : 3.1f;
+            if(distance<=reach){s.DisengagedAt=-1;return;}
+            if(s.DisengagedAt<0)s.DisengagedAt=Clock.AudioElapsed;
+            if(Clock.AudioElapsed-s.DisengagedAt<musicTrack.Interval(Clock.CurrentBeat)*2)return;
+            // Abandon an out-of-range short phrase without crediting a hit or completed phrase.
+            // An opening rush is legal; later majors still require their original CD and ordinary exchange.
+            if(s.MotifStep>0 || s.LastMajor==BossMove.None)
+            {
+                s.MotifStep=0;s.PhraseFinished=false;s.MajorOffer=true;
+                s.RepositionQueued=s.EscapeQueued=false;s.DisengagedAt=-1;
+                GameplayEvent?.Invoke("BossDistanceReassessed");
+            }
+        }
+
+        // This owns voluntary movement only. Existing hit reactions, rush and slam retain priority.
+        bool BossCanReposition(FreeEnemy enemy) => beatHitTarget!=enemy && !enemy.Telegraphing && !enemy.Slam.Active &&
+            !enemy.BossRushActive && !enemy.PushPending && !BossGuardActive(enemy) && !BossRipostePending(enemy) && BossRecoveryRemaining(enemy)<=0 &&
+            localTime>=enemy.StaggerUntil && localTime>=enemy.KnockbackUntil &&
+            localTime-enemy.HurtAt>=enemy.LightReactionDuration+.03f &&
+            (!bossCadence.TryGetValue(enemy,out var state) || (!state.RushFollowupPending && Clock.AudioElapsed>=state.CounterProtectedUntil));
+
+        Vector3 ClampBossDuelTarget(FreeEnemy enemy,Vector3 target) =>
+            ClampBossTravelTarget(target,ClockyardBossHallLayout.FightBounds,enemy.Body.radius+.35f);
+
+        static Vector3 ClampBossTravelTarget(Vector3 target,Bounds area,float margin)
+        {
+            target.x=Mathf.Clamp(target.x,area.min.x+margin,area.max.x-margin);
+            target.z=Mathf.Clamp(target.z,area.min.z+margin,area.max.z-margin);
+            return target;
+        }
+
+        Bounds BossPursuitBounds(FreeEnemy enemy)
+        {
+            var area=ClockyardBossHallLayout.FightBounds;
+            Vector3 player=PlayerPosition;
+            // The inner duel space still bounds every retreat and sidestep. For a visible
+            // opponent on the actual hall floor, let pursuit close only as far as that opponent.
+            if(linkedMap && !area.Contains(player) &&
+                Mathf.Abs(player.y-ClockyardBossHallLayout.FloorY)<=CombatVerticalReach &&
+                player.x>=ClockyardBossHallLayout.MinX && player.x<=ClockyardBossHallLayout.MaxX &&
+                player.z>=ClockyardBossHallLayout.MinZ && player.z<=ClockyardBossHallLayout.MaxZ &&
+                HasCombatLineTo(enemy))
+                area.Encapsulate(player);
+            return area;
+        }
+
+        void TryStartBossReposition(FreeEnemy enemy,BossCadenceState s)
+        {
+            int beat=Clock.CurrentBeat;
+            if(s.PhaseOpenerPending || airOwner!=null)return;
+            if(s.MotifStep==0 && TryBeginAirVolley(enemy,s,beat))return;
+            if(HasRecentBossPressure(s) && TryBeginBossGuard(enemy,beat))return;
+            bool pressure=s.PressureHits>=3 && Clock.AudioElapsed-s.LastPressureAt<=musicTrack.Interval(beat)*4;
+            if(s.MotifStep>0 && !pressure)return;
+            if((!pressure && !s.RepositionQueued && !s.EscapeQueued) || s.Repositioning || !BossCanReposition(enemy))return;
+            bool longStep=pressure && beat>=s.PressureStepReadyBeat;
+            if(beat<s.RepositionReadyBeat || (pressure && !longStep) || Clock.AudioElapsed<s.RepositionProbeAt)return;
+            Vector3 toPlayer=Vector3.ProjectOnPlane(PlayerPosition-enemy.Root.position,Vector3.up);
+            float distance=toPlayer.magnitude;if(distance<.1f || distance>3.1f)return;
+            Vector3 away=-toPlayer.normalized;
+            Vector3 tangent=Vector3.Cross(Vector3.up,toPlayer.normalized)*(s.CompletedPhrases%2==0?1:-1);
+            bool retreat=longStep || s.EscapeQueued || s.CompletedPhrases%2!=0;
+            // A wall immediately behind the conductor should lead to a side exit. Choose
+            // an actually swept route before committing the cooldown or playing the feet.
+            Vector3 direction=Vector3.zero;
+            float travel=0;
+            for(int attempt=0;attempt<(longStep?4:2);attempt++)
+            {
+                Vector3 side=tangent*(attempt%2==0?1:-1);
+                Vector3 desired=longStep
+                    ? (attempt<2?away*1.35f+side*1.55f:side*2.1f)
+                    : retreat?(away*2.2f+side*.4f):(away*.35f+side*1.15f);
+                Vector3 path=Vector3.ProjectOnPlane(ClampBossDuelTarget(enemy,enemy.Root.position+desired)-enemy.Root.position,Vector3.up);
+                if(path.magnitude<(longStep?1.8f:.35f))continue;
+                float allowed=BossGroundTravelAllowance(enemy,path.normalized,path.magnitude);
+                if(allowed<(longStep?1.8f:.35f) || allowed<=travel)continue;
+                direction=path.normalized;travel=allowed;
+                if(!longStep || travel>=2f)break;
+            }
+            if(travel==0)
+            {
+                if(pressure)TryBeginBossGuard(enemy,beat);
+                s.RepositionProbeAt=Clock.AudioElapsed+.25;
+                return;
+            }
+            s.Retreat=retreat;s.PressureRetreat=longStep;
+            s.RepositionQueued=s.EscapeQueued=false;s.PressureHits=0;s.BraceUntil=0;
+            s.RepositionReadyBeat=beat+Math.Max(8,bossRepositionCooldownBeats);
+            if(longStep)
+            {
+                s.GuardPressure=0;s.PressureResponses++;s.StepOrigin=enemy.Root.position;
+                s.PressureStepReadyBeat=beat+Math.Max(8,bossRepositionCooldownBeats);
+            }
+            s.StepDirection=direction;s.StepLength=s.StepRemaining=travel;
+            s.StepStartsAt=Clock.AudioElapsed+(longStep?.12:0);s.Repositioning=true;
+            s.StepDeadline=Clock.AudioElapsed+musicTrack.Interval(beat)*(longStep?1.5:1);
+            GameplayEvent?.Invoke(s.Retreat?"BossStepBackStarted":"BossRepositionStarted");
+        }
+
+        bool TickBossDuelMovement(FreeEnemy enemy,float deltaTime)
+        {
+            var s=BossCadence(enemy);enemy.PuppetMotion.SetDuelLocomotion(false,false);
+            RefreshBossRushFollowup(enemy,s);
+            if(s.RushFollowupPending)
+            {
+                Vector3 toward=Vector3.ProjectOnPlane(PlayerPosition-enemy.Root.position,Vector3.up);
+                if(toward.sqrMagnitude>.001f)enemy.Root.rotation=Quaternion.RotateTowards(enemy.Root.rotation,Quaternion.LookRotation(toward),360*deltaTime);
+                return true; // Short braking/aiming only, never a hidden third pursuit segment.
+            }
+            RefreshBossDefense(enemy,s);
+            if(s.Guarding)
+            {
+                Vector3 toward=Vector3.ProjectOnPlane(PlayerPosition-enemy.Root.position,Vector3.up);
+                if(toward.sqrMagnitude>.001f)enemy.Root.rotation=Quaternion.RotateTowards(enemy.Root.rotation,Quaternion.LookRotation(toward),90*deltaTime);
+                return true;
+            }
+            if(!BossCanReposition(enemy))
+            {
+                if(s.PressureRetreat)CancelBossPressureStep(enemy,s);
+                s.Repositioning=false;s.StepRemaining=0;s.DisengagedAt=-1;
+                return true; // Never fall through to generic approach.
+            }
+            RefreshBossReorganization(enemy,s);
+            Vector3 offset=Vector3.ProjectOnPlane(PlayerPosition-enemy.Root.position,Vector3.up);
+            RefreshBossDisengagement(enemy,s,Vector3.Distance(PlayerPosition,enemy.Root.position));
+            if(s.MotifStep==0 && offset.magnitude<1.2f && Clock.CurrentBeat>=s.RepositionReadyBeat)s.RepositionQueued=true;
+            TryStartBossReposition(enemy,s);
+            if(s.Guarding || airOwner==enemy)return true;
+            if(s.Repositioning)
+            {
+                if(Clock.AudioElapsed>=s.StepDeadline || s.StepRemaining<=.02f)
+                { FinishBossReposition(enemy,s);return true; }
+                Vector3 before=enemy.Root.position;
+                Vector3 facingDirection=offset; // Keep the opponent in front during lateral combat steps.
+                if(facingDirection.sqrMagnitude>.001f)
+                    enemy.Root.rotation=Quaternion.RotateTowards(enemy.Root.rotation,Quaternion.LookRotation(facingDirection),360*deltaTime);
+                if (Clock.AudioElapsed < s.StepStartsAt) return true;
+                float stepSpeed=s.PressureRetreat?5.5f:s.Retreat?5f:3f;
+                float step=Mathf.Min(stepSpeed*deltaTime,s.StepRemaining);
+                bool blocked=MoveBossOnGround(enemy,s.StepDirection,step);
+                float moved=Vector3.ProjectOnPlane(enemy.Root.position-before,Vector3.up).magnitude;
+                s.StepRemaining-=step;enemy.PuppetMotion.SetDuelLocomotion(moved>.0001f,s.Retreat,s.PressureRetreat);
+                if(blocked || (step>.001f && moved<step*.15f))FinishBossReposition(enemy,s);
+                return true;
+            }
+            // Attack/observation cooldowns gate decisions, never the pursuit or idle facing.
+            if(offset.sqrMagnitude>.001f)
+                enemy.Root.rotation=Quaternion.RotateTowards(enemy.Root.rotation,Quaternion.LookRotation(offset),360*deltaTime);
+            float distance=offset.magnitude;
+            if(distance>2.3f && distance<=5.4f && Clock.AudioElapsed<s.HoldDistanceUntil)return true;
+            if(distance>13 && (!linkedMap || !ClockyardBossHallLayout.FightBounds.Contains(PlayerPosition)))return true;
+            if(distance>2.15f)s.ClosingDistance=true;
+            if(distance<=1.85f)s.ClosingDistance=false;
+            if(!s.ClosingDistance || distance<.001f)return true;
+            // Existing jog closes an actual gap; blend to the old walk speed near melee space.
+            float closeSpeed=BossPhase(enemy)==2?2.65f:2.25f;
+            float speed=Mathf.Lerp(closeSpeed,BossPhase(enemy)==2?3.7f:3.4f,Mathf.InverseLerp(1.85f,2.4f,distance));
+            float requested=Mathf.Min(speed*deltaTime,distance-1.85f);
+            var pursuitArea=BossPursuitBounds(enemy);
+            Vector3 chosen=Vector3.zero;float travel=0;
+            for(int attempt=0;attempt<5;attempt++)
+            {
+                float angle=attempt==0?0:attempt==1?45:attempt==2?-45:attempt==3?80:-80;
+                Vector3 direction=Quaternion.AngleAxis(angle,Vector3.up)*offset.normalized;
+                Vector3 target=ClampBossTravelTarget(enemy.Root.position+direction*requested,pursuitArea,enemy.Body.radius+.35f);
+                Vector3 path=Vector3.ProjectOnPlane(target-enemy.Root.position,Vector3.up);
+                float step=Mathf.Min(requested,path.magnitude); // A rush may have ended outside the inner duel space.
+                if(step<.0001f)continue;
+                float allowed=BossGroundTravelAllowance(enemy,path.normalized,step);
+                if(allowed<step*.8f)continue;
+                chosen=path.normalized;travel=allowed;break;
+            }
+            if(travel>.0001f)
+            {
+                Vector3 before=enemy.Root.position;MoveBossOnGround(enemy,chosen,travel);
+                if(Vector3.ProjectOnPlane(enemy.Root.position-before,Vector3.up).sqrMagnitude>.00000001f)
+                    enemy.PuppetMotion.SetRushMotion(3,localTime);
+            }
+            return true;
+        }
+
+        void FinishBossReposition(FreeEnemy enemy,BossCadenceState s)
+        {
+            s.Repositioning=false;s.StepRemaining=0;
+            if(s.PressureRetreat && Vector3.ProjectOnPlane(enemy.Root.position-s.StepOrigin,Vector3.up).magnitude>=1.8f)
+            {
+                // Face the opponent across the new gap. The original rush/slam range,
+                // per-move cooldown and major-spacing tests still own the next commitment.
+                if(s.MotifStep==0)s.MajorOffer=true;
+                s.HoldDistanceUntil=Clock.AudioElapsed+musicTrack.Interval(Clock.CurrentBeat)*.65;
+            }
+            s.PressureRetreat=false;
+            s.ObserveUntil=Clock.AudioElapsed+musicTrack.Interval(Clock.CurrentBeat)*.2;
+            enemy.PuppetMotion.SetDuelLocomotion(false,false);
+            GameplayEvent?.Invoke("BossRepositionFinished");
+        }
+    }
+}

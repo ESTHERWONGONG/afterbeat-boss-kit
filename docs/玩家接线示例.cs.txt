@@ -1,0 +1,30 @@
+// 可选：已有受击系统时，将下面的分支合并进已有接收器。
+// 单独使用请保存为 PlayerBossReceiver.cs，挂在玩家根节点并绑定 DamagePlayer 动态 int 事件。
+// 玩家格挡或闪避的起止帧由已有输入/动作系统设置以下四个布尔值。
+using Afterbeat.BossKit;
+using UnityEngine;
+using UnityEngine.Events;
+
+public sealed class PlayerBossReceiver : MonoBehaviour, IAfterbeatBossTarget
+{
+    public UnityEvent<int> damagePlayer = new UnityEvent<int>();
+    public bool rolling, perfectDodge, guarding, perfectGuard;
+
+    public PlayerReply ResolveBossHit(AfterbeatBoss boss, Technique move, int damage, bool blockable, Vector3 origin)
+    {
+        if (rolling) return perfectDodge ? PlayerReply.PerfectDodge : PlayerReply.Dodged;
+        if (blockable && guarding) return perfectGuard ? PlayerReply.PerfectParry : PlayerReply.Blocked;
+
+        damagePlayer.Invoke(damage);
+        // 在这里通知现有受击/击退系统。砸地实际命中时，方向是 transform.position - origin。
+        // 包内附原 PlayerBossLaunchMotion，可由已有 CharacterController 运动循环驱动。
+        return PlayerReply.Hit;
+    }
+
+    // 请从武器自己的命中回调调用，示例为伤害 1 的普通轻击。
+    public void OnWeaponContact(Collider collider, bool onBeat)
+    {
+        var boss = collider.GetComponentInParent<AfterbeatBoss>();
+        if (boss) boss.ReceivePlayerHit(transform.position, 1, true, onBeat);
+    }
+}

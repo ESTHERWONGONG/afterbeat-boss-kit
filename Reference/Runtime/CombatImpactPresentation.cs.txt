@@ -1,0 +1,635 @@
+using System;
+using System.Collections.Generic;
+using MidnightMusicRoom.Core;
+using UnityEngine;
+using UnityEngine.Rendering;
+using Enemy = MidnightMusicRoom.FreeRhythmCombatController.FreeEnemy;
+
+namespace MidnightMusicRoom
+{
+    // Samples after the native skeleton and the ordinary follow rig have established this frame's pose.
+    [DefaultExecutionOrder(850)]
+    public sealed partial class CombatImpactPresentation : MonoBehaviour
+    {
+        FreeRhythmCombatController game;
+        MidnightHudPresentation hud;
+        AudioSource accent;
+        AudioClip wood, brass, drum, cadence, cymbalRelease, conductorRelease, lightKnuckle, heavyKnuckle;
+        public bool LastStrikeOnBeat { get; private set; }
+        public bool LastStrikePerfect { get; private set; }
+        public float LastStrikeRewardGain { get; private set; }
+        public float LastStrikeRadiusScale { get; private set; }
+        public bool LastStrikeWave { get; private set; }
+        public string LastStrikeSound { get; private set; }
+        Material ink;
+        AttackPhaseLight phaseLight;
+        Mesh strikeShape, cymbalShape, conductorShape, guardEcho, contactCore;
+        // HDR line cores bloom locally; silhouette stays amber rather than a white screen wash.
+        static readonly Color MainGold = new Color(1.48f,1.01f,.27f);
+        static readonly Color ContactGlint = new Color(2.16f,1.54f,.54f);
+        readonly Burst[] pool = new Burst[12];
+        int nextBurst, combo;
+        double lastHit = -100, impulseAt = -100;
+        float impulse, impulseSign, impulseDuration = .14f;
+        LineRenderer ribbon, resonance;
+        readonly Vector3[] arcPoints = new Vector3[17];
+        Vector3 resonanceFrom, resonanceTo, resonanceSide;
+        double resonanceAt = -100;
+        readonly Vector3[] points = new Vector3[8];
+        readonly double[] times = new double[8];
+        int pointCount;
+        long ribbonPlan = -1;
+        Transform leftHand, rightHand, leftFoot;
+        enum Stroke { Jab, Hook, Martelo }
+        readonly MeshRenderer[] strokeRenderers = new MeshRenderer[3];
+        readonly Mesh[] strokeMeshes = new Mesh[3];
+        MaterialPropertyBlock strokeTint, ribbonTint;
+        static readonly Color[] StrokeColors = {
+            new Color(1.82f,1.15f,.43f), new Color(1.82f,1.49f,.83f), new Color(2.18f,1.41f,.26f)
+        };
+        double trailClock, previousDrawTime;
+        float previousSource;
+        Vector3 strokeDirection;
+        public int ContactCount { get; private set; }
+        public int ComboCount => combo;
+        public int DefeatsPresented { get; private set; }
+        public int WallImpactCount { get; private set; }
+        public int TrailSamples { get; private set; }
+        public float CameraKickDegrees { get; private set; }
+
+        sealed class Burst
+        {
+            public Transform transform;
+            public MeshRenderer renderer;
+            public MeshFilter filter;
+            public MaterialPropertyBlock properties = new MaterialPropertyBlock();
+            public double start = -100;
+            public float duration, radius;
+            public Color color;
+            public float gain=1;
+            public bool neutral;
+        }
+
+        public static CombatImpactPresentation Create(FreeRhythmCombatController game, FreeCombatHud hud)
+        {
+            var fx = new GameObject("CombatImpactPresentation").AddComponent<CombatImpactPresentation>();
+            fx.transform.SetParent(game.transform, false);
+            fx.game = game;
+            fx.hud = hud.GetComponentInChildren<MidnightHudPresentation>(true);
+            fx.Prepare();
+            game.GameplayEvent += fx.OnEvent;
+            return fx;
+        }
+
+        void Prepare()
+        {
+            var shader = Resources.Load<Shader>("MidnightHUD/WorldBeatNotes");
+            ink = new Material(shader) { name = "CombatInk" };
+            ink.SetColor("_Tint", Color.white * 1.35f);
+            // A cymbal leaves six slim splinters, the snare ten spokes and the conductor
+            // fourteen broad fragments. Different silhouettes survive even in grayscale.
+            cymbalShape = MakeStarburst(6,.73f);
+            strikeShape = MakeStarburst(10,1);
+            conductorShape = MakeStarburst(14,1.24f);
+            guardEcho = MakeGuardEcho();
+            contactCore = MakeStarburst(4,.38f);
+            PrepareDirectionalSparks();
+            PrepareAccentWaves();
+            phaseLight=AttackPhaseLight.Create(transform,game,1);
+            for (int i=0; i<pool.Length; i++)
+            {
+                var obj = new GameObject("ContactSlash");
+                obj.transform.SetParent(transform, false);
+                var filter = obj.AddComponent<MeshFilter>();
+                filter.sharedMesh = strikeShape;
+                var render = obj.AddComponent<MeshRenderer>();
+                render.sharedMaterial = ink;
+                render.shadowCastingMode = ShadowCastingMode.Off;
+                render.receiveShadows = false;
+                render.enabled = false;
+                pool[i] = new Burst { transform = obj.transform, renderer = render, filter = filter };
+            }
+            ribbon = new GameObject("StrikingLimbTrail").AddComponent<LineRenderer>();
+            ribbon.transform.SetParent(transform, false);
+            ribbon.sharedMaterial = ink;
+            ribbon.useWorldSpace = true;
+            ribbon.positionCount = 0;
+            ribbon.startColor = new Color(1,.44f,.12f,0);
+            ribbon.endColor = new Color(1,.88f,.51f,.9f);
+            ribbon.startWidth = .002f;
+            ribbon.endWidth = .04f;
+            ribbon.numCapVertices = 2;
+            ribbon.shadowCastingMode = ShadowCastingMode.Off;
+            EnsureStrokeRenderers();
+            ResolveLimbs();
+            resonance = new GameObject("BeatHitResonance").AddComponent<LineRenderer>();
+            resonance.transform.SetParent(transform,false);
+            resonance.sharedMaterial=ink; resonance.useWorldSpace=true;
+            resonance.shadowCastingMode=ShadowCastingMode.Off; resonance.receiveShadows=false;
+            resonance.numCapVertices=2; resonance.positionCount=0;
+            accent = gameObject.AddComponent<AudioSource>();
+            accent.playOnAwake = false;
+            wood = MakeSound(0); brass = MakeSound(1); drum = MakeSound(2); cadence = MakeSound(3);
+            cymbalRelease = MakeSound(3, 1.50f, .74f);
+            conductorRelease = MakeSound(3, .64f, 1.38f);
+            lightKnuckle = MakeKnuckleTransient(false);
+            heavyKnuckle = MakeKnuckleTransient(true);
+        }
+
+        // The physical ending stroke remains audible and visible without a timed bonus.
+        // It does not judge the player's timing or mutate the displayed rhythm chain.
+        public void FinisherBase(Enemy enemy,Vector3 contactPoint,Vector3 direction,bool killed)
+        {
+            ContactCount++;
+            LastStrikeOnBeat=LastStrikePerfect=false;LastStrikeRewardGain=.45f;
+            LastStrikeRadiusScale=.55f;LastStrikeWave=false;LastStrikeSound="DryFinisher";
+            Emit(contactPoint,direction,.23f,.12f,MainGold,strikeShape,.45f,true);
+            accent.PlayOneShot(wood,.095f);accent.PlayOneShot(lightKnuckle,.07f);
+            Kick(.035f,direction);
+            if(killed)DefeatsPresented++;
+        }
+
+        public void Strike(Enemy enemy, Vector3 contactPoint, Vector3 direction, bool heavy, bool powered, bool beatHit, bool killed, int comboStep, bool onBeat=true, bool perfect=false,bool countContact=true,bool fourth=false,bool counter=false)
+        {
+            double now = game.Clock.AudioElapsed;
+            if (now - lastHit > ChainSeconds()) combo = 0;
+            LastStrikeOnBeat=onBeat;LastStrikePerfect=onBeat&&perfect;
+            LastStrikeRewardGain=onBeat?(perfect?1.25f:1f):.55f;
+            LastStrikeRadiusScale=onBeat?(powered?1.38f:perfect?1.16f:1):.65f;LastStrikeWave=onBeat;
+            if(onBeat){combo=game.Rules.CurrentChain;lastHit=now;}else{combo=0;lastHit=-100;hud.ClearCombo();}
+            if(countContact)ContactCount++;
+            // Reserve the strongest silhouette for the actual finishing Beat Hit or a kill.
+            bool accentHit = onBeat && (beatHit || killed);
+            var puppet = enemy?.PuppetMotion;
+            string role = puppet ? puppet.role ?? "" : "";
+            bool cymbal = role.Contains("铜钹"), snare = role.Contains("军鼓");
+            bool conductor = enemy != null && enemy.IsBoss;
+            float height = puppet ? puppet.modelHeight : enemy?.Body != null ? enemy.Body.height : 1.75f;
+            float scale = Mathf.Clamp(Mathf.Sqrt(Mathf.Max(.1f,height)/1.85f),.85f,1.30f);
+            var silhouette = cymbal ? cymbalShape : conductor ? conductorShape : strikeShape;
+            Color tint = Color.Lerp(MainGold, ContactGlint, accentHit ? .58f : heavy ? .25f : 0);
+            // Keep the visible spark on the near skin, just clear of the animated limb and mesh.
+            // The actual capsule contact, damage, world lettering and resonance endpoint stay shared.
+            Vector3 surface = enemy?.Root ? Vector3.ProjectOnPlane(contactPoint-enemy.Root.position, Vector3.up) : -direction;
+            surface = surface.sqrMagnitude>.0001f ? surface.normalized : -direction.normalized;
+            Vector3 spark = contactPoint + surface*Mathf.Clamp(height*.014f,.018f,.045f) + Vector3.up*height*.011f;
+            Emit(spark, direction, scale*LastStrikeRadiusScale*(accentHit ? .868f : heavy ? .644f : .420f),
+                (accentHit ? .25f : heavy ? .19f : .13f) * Mathf.Lerp(1,scale,.55f), tint, silhouette,LastStrikeRewardGain,!onBeat);
+            if(onBeat)EmitDirectionalSparks(spark,direction,scale,heavy,accentHit,LastStrikeRewardGain);
+            phaseLight.Contact(spark,direction,heavy,onBeat,false,false,scale,onBeat&&perfect);
+            game.GetComponent<WorldContactJudgment>()?.ShowComboMilestone(combo,contactPoint);
+            // A brief sharp centre plus a separated fine arc reads as struck brass, not dense fog.
+            if(onBeat)Emit(spark, direction, scale*(accentHit ? .24f : heavy ? .19f : .13f),
+                accentHit ? .105f : heavy ? .085f : .065f, ContactGlint, contactCore,LastStrikeRewardGain);
+            if(onBeat && (heavy || accentHit || powered))
+                Emit(spark,direction,scale*(accentHit ? .69f : powered ? .82f : .52f),
+                    accentHit ? .27f : .21f,new Color(1.65f,1.16f,.37f,.58f),guardEcho);
+            if (onBeat && beatHit)
+            {
+                ResolveLimbs();
+                var hand = heavy ? leftFoot : game.FullBodyMotion && game.FullBodyMotion.PunchSide == "Left" ? leftHand : rightHand;
+                resonanceFrom = hand ? hand.position : game.PlayerPosition+Vector3.up*.9f;
+                resonanceTo = contactPoint;
+                var travel = resonanceTo-resonanceFrom;
+                var view = game.ActiveCamera ? game.ActiveCamera.transform.forward : Vector3.forward;
+                resonanceSide = Vector3.Cross(travel,view).normalized;
+                if (resonanceSide.sqrMagnitude < .01f) resonanceSide=Vector3.up;
+                resonanceAt = now;
+            }
+            if (accentHit)
+            {
+                // A final strike leaves a small afterglint above the contact. Its reach follows the
+                // figure's height, so a cymbal closes quickly and the tall conductor trails longer.
+                float tail = killed ? (conductor ? .31f : snare ? .22f : .16f) : .15f;
+                var afterglint = killed ? spark + Vector3.up*height*.065f : spark;
+                Emit(afterglint, -direction, .42f*scale, tail, ContactGlint, silhouette);
+            }
+            float kick=onBeat?(powered?1.05f:beatHit?(perfect?1.28f:1.04f):killed?1:heavy?.63f:.24f)*(perfect?1.12f:1):(heavy?.055f:.025f);
+            Kick(kick,direction);
+            PresentContactAccent(enemy,contactPoint,direction,onBeat&&fourth,onBeat&&counter);
+            if(onBeat)
+            {
+                var sound=cymbal?brass:snare||conductor?drum:wood;
+                accent.PlayOneShot(sound,(heavy||accentHit?.30f:.20f)*(perfect?1.16f:1));
+                if(perfect)accent.PlayOneShot(brass,.055f);
+                if(powered)accent.PlayOneShot(drum,.15f);
+                accent.PlayOneShot(heavy?heavyKnuckle:lightKnuckle,heavy?.16f:.11f);
+                LastStrikeSound=perfect?"WoodBrassFifth":"WoodBrassBell";
+                if(killed||beatHit)
+                {
+                    var release=killed&&conductor?conductorRelease:killed&&cymbal?cymbalRelease:cadence;
+                    accent.PlayOneShot(release,killed?.38f:.24f);
+                }
+            }
+            else
+            {
+                accent.PlayOneShot(wood,heavy?.13f:.095f);
+                LastStrikeSound="DryWood";
+            }
+            if (killed) DefeatsPresented++;
+            string phrase = beatHit ? "BEAT HIT" : game.LastComboPhrase;
+            if(onBeat)hud.ShowCombo(combo, phrase, killed, now, ChainSeconds());
+        }
+
+        public void Wall(Vector3 point, Vector3 direction)
+        {
+            WallImpactCount++;
+            PresentWallAccent(point,direction);
+        }
+
+        float ChainSeconds() => (float)(4 * game.musicTrack.Interval(Math.Max(0, game.Clock.CurrentBeat)));
+
+        void Emit(Vector3 point, Vector3 direction, float radius, float duration, Color color, Mesh shape = null,float gain=1,bool neutral=false)
+        {
+            Camera cam = game.ActiveCamera;
+            if (!cam) return;
+            var b = pool[nextBurst++ % pool.Length];
+            b.filter.sharedMesh = shape ? shape : strikeShape;
+            b.start = game.Clock.AudioElapsed; b.duration = duration; b.radius = radius; b.color = color;b.gain=gain;b.neutral=neutral;
+            var view = cam.transform;
+            float dx = Vector3.Dot(direction,view.right), dy = Vector3.Dot(direction,view.up);
+            float angle = Mathf.Abs(dx) + Mathf.Abs(dy) > .12f ? Mathf.Atan2(dy,dx)*Mathf.Rad2Deg : 28f;
+            b.transform.SetPositionAndRotation(point - view.forward * .035f,
+                view.rotation * Quaternion.Euler(0,0,angle + (nextBurst % 3 - 1)*13));
+            b.renderer.enabled = true;
+            RenderBurst(b,0);
+        }
+
+        void RenderBurst(Burst b,float t)
+        {
+            if (t >= 1) { b.renderer.enabled = false; return; }
+            float expansion = 1 - Mathf.Pow(1 - t,3);
+            b.transform.localScale = Vector3.one * (b.radius * (.58f + expansion * .8f));
+            var tint = b.neutral || b.filter.sharedMesh==guardEcho ? b.color : Color.Lerp(ContactGlint,b.color,Mathf.Min(1,t*4));
+            tint.r*=b.gain;tint.g*=b.gain;tint.b*=b.gain;
+            tint.a = b.color.a * (1 - Mathf.SmoothStep(0,1,t));
+            b.properties.SetColor("_Tint",tint);
+            b.renderer.SetPropertyBlock(b.properties);
+        }
+
+        public void IncomingImpulse(float degrees, Vector3 direction) => Kick(degrees, direction);
+
+        void Kick(float amplitude, Vector3 direction, float duration = .14f)
+        {
+            impulse = amplitude;
+            impulseDuration = duration;
+            impulseSign = game.ActiveCamera && Vector3.Dot(game.ActiveCamera.transform.right,direction)<0 ? -1 : 1;
+            impulseAt = game.Clock.AudioElapsed;
+        }
+
+        void OnEvent(string message)
+        {
+            hud?.NotifyFeedbackEvent(message,game.Clock.AudioElapsed);
+            PresentDefenceAccent(message);
+            if(message=="BossPhaseTwo") PresentBossPhaseAccent();
+            if(message=="BossGuarded") accent.PlayOneShot(wood,.28f);
+            if(message=="BossRushBlocked") accent.PlayOneShot(drum,.26f);
+            if(message=="CounterReady")accent.PlayOneShot(cadence,.075f);
+            if(message=="Paused")accent.Pause();
+            else if(message=="Resumed")accent.UnPause();
+            if (message == "Restart")
+            {
+                combo = ContactCount = DefeatsPresented = WallImpactCount = TrailSamples = 0;
+                lastHit = impulseAt = resonanceAt = -100;
+                phaseLight.ResetLights();
+                ResetAccentWaves();
+                resonance.positionCount=0;
+                foreach (var b in pool) b.renderer.enabled = false;
+                ClearStroke();
+                accent.Stop();
+            }
+            if (message=="AttackCancelled" || message=="Hurt" || message=="Won") ClearStroke();
+            if (message=="Miss" || message=="BeatHitMiss" || message=="Hurt" || message=="Restart")
+            {
+                combo = 0; hud.ClearCombo();
+            }
+            if (message=="Parry" || message=="EchoSuccess")
+            {
+                var point=game.PlayerPosition+Vector3.up*.85f;
+                Emit(point,game.PlayerFacing,.31f,.15f,MainGold,cymbalShape);
+                Emit(point,game.PlayerFacing,.45f,.22f,new Color(.39f,.76f,1,.72f),guardEcho);
+                hud.ShowAccent(message=="Parry"?"Parry":"Echo",game.Clock.AudioElapsed);
+            }
+        }
+
+        void LateUpdate()
+        {
+            if (!game || game.Clock == null) return;
+            bool playing = game.HasStarted && !game.Paused && !game.Rules.Dead && !game.Rules.Won;
+            TickAccentWaves(playing);
+            if(playing) { TickPlayerWallAccent(); TickPhaseBell(); }
+            if (!playing)
+            {
+                if (!game.Paused) { phaseLight.ResetLights(); resonance.positionCount=0; ClearStroke(); foreach(var b in pool)b.renderer.enabled=false; }
+                else if(game.ActiveAttack==null) ClearStroke();
+                return;
+            }
+            double now=game.Clock.AudioElapsed;
+            foreach (var b in pool) if (b.renderer.enabled) RenderBurst(b,Mathf.Clamp01((float)((now-b.start)/b.duration)));
+            if (combo>0 && now-lastHit>ChainSeconds()) { combo=0; hud.ClearCombo(); }
+            float age=(float)(now-impulseAt);
+            CameraKickDegrees = 0;
+            if (age>=0 && age<impulseDuration && game.ActiveCamera && game.CameraRig && !game.CameraRig.Paused)
+            {
+                // The follow rig writes an absolute pose before this additive rotation each frame.
+                CameraKickDegrees = impulse * Mathf.Cos(age*(impulseDuration>.15f?28:44)) * (1 - Mathf.SmoothStep(0,1,age/impulseDuration));
+                game.ActiveCamera.transform.rotation *= Quaternion.Euler(-CameraKickDegrees*.58f,0,CameraKickDegrees*.77f*impulseSign);
+            }
+            phaseLight.Tick();
+            TickTrail(now);
+            float waveAge = (float)(now-resonanceAt);
+            if(waveAge >= 0 && waveAge < .25f)
+            {
+                float head=Mathf.Clamp01(.24f+waveAge/.105f);
+                float tail=Mathf.Clamp01((waveAge-.06f)/.19f);
+                for(int i=0;i<arcPoints.Length;i++)
+                {
+                    float t=Mathf.Lerp(tail,head,i/(float)(arcPoints.Length-1));
+                    float bend=Mathf.Sin(t*Mathf.PI)*Mathf.Sin(t*Mathf.PI*3-waveAge*20)*.10f;
+                    arcPoints[i]=Vector3.Lerp(resonanceFrom,resonanceTo,t)+resonanceSide*bend;
+                }
+                resonance.positionCount=arcPoints.Length; resonance.SetPositions(arcPoints);
+                resonance.widthMultiplier=1;
+                resonance.startWidth=.006f;
+                resonance.endWidth=.047f*(1-tail);
+                resonance.startColor=new Color(1,.50f,.12f,.30f*(1-tail));
+                resonance.endColor=new Color(1,.91f,.57f,1-tail);
+            }
+            else resonance.positionCount=0;
+        }
+
+        static readonly string[] StrokeNames={"BrassJab","AmberHook","GoldMartelo"};
+        void EnsureStrokeRenderers()
+        {
+            if(strokeTint==null) strokeTint=new MaterialPropertyBlock();
+            if(strokeRenderers[0] && strokeRenderers[1] && strokeRenderers[2]) return;
+            // A Play-mode script reload can keep the generated scene children but clear the readonly arrays.
+            for(int i=0;i<StrokeNames.Length;i++)
+            {
+                var t=transform.Find(StrokeNames[i]);
+                if(t && t.TryGetComponent(out MeshRenderer existing))
+                {
+                    strokeRenderers[i]=existing;
+                    strokeMeshes[i]=existing.GetComponent<MeshFilter>().sharedMesh;
+                    continue;
+                }
+                var obj=new GameObject(StrokeNames[i]);obj.transform.SetParent(transform,false);
+                strokeMeshes[i]=MakeStroke((Stroke)i);obj.AddComponent<MeshFilter>().sharedMesh=strokeMeshes[i];
+                var render=obj.AddComponent<MeshRenderer>();render.sharedMaterial=ink;
+                render.shadowCastingMode=ShadowCastingMode.Off;render.receiveShadows=false;render.enabled=false;
+                strokeRenderers[i]=render;
+            }
+        }
+
+        void ResolveLimbs()
+        {
+            if (leftHand && rightHand && leftFoot || !game.FullBodyMotion) return;
+            foreach (var bone in game.FullBodyMotion.GetComponentsInChildren<Transform>(true))
+            {
+                if(bone.name=="LeftHand") leftHand=bone;
+                else if(bone.name=="RightHand") rightHand=bone;
+                else if(bone.name=="LeftFoot") leftFoot=bone;
+            }
+        }
+
+        void ClearStroke()
+        {
+            if(ribbonPlan==-1 && pointCount==0) return;
+            pointCount=ribbon.positionCount=0; ribbonPlan=-1;
+            foreach(var render in strokeRenderers) if(render)render.enabled=false;
+        }
+
+        void TickTrail(double now)
+        {
+            var plan=game.ActiveAttack;
+            var motion=game.FullBodyMotion;
+            if(plan==null || !motion) { phaseLight.ClearAnticipation(); ClearStroke(); return; }
+            ResolveLimbs();
+            bool heavy=plan.Kind==RhythmAttackKind.Heavy;
+            Stroke style=heavy?Stroke.Martelo:motion.PunchSide=="Left"?Stroke.Jab:Stroke.Hook;
+            Transform limb=heavy?leftFoot:style==Stroke.Jab?leftHand:rightHand;
+            if(!limb){phaseLight.ClearAnticipation();ClearStroke();return;}
+            // Ordinary O has no accumulating preparation ring. Its reward is confirmed
+            // at contact; only the deliberate heavy action carries an anticipation cue.
+            if(heavy && now<plan.ContactSongTime-.055)
+                phaseLight.Anticipation(limb.position,Mathf.InverseLerp((float)plan.StartSongTime,(float)plan.ContactSongTime,(float)now),heavy);
+            else phaseLight.ClearAnticipation();
+            var poseTimes=heavy?motion.heavyKickTimes:motion.boxingTimes;
+            float source=heavy?motion.HeavyKickSourceTime:motion.BoxingSourceTime;
+            float strike=heavy?(motion.HeavyKickPowered?motion.poweredKickStrikeSeconds:motion.heavyKickStrikeSeconds):
+                plan.SequenceStep==2?.105f:.145f;
+            float recovery=Mathf.InverseLerp(poseTimes.y,poseTimes.z,source);
+            float followThrough=heavy?.47f:.83f;
+            if(now < Math.Max(plan.StartSongTime,plan.ContactSongTime-strike-.018) || recovery>=followThrough)
+            {ClearStroke();return;}
+
+            if(plan.Id!=ribbonPlan)
+            {
+                ClearStroke(); ribbonPlan=plan.Id; pointCount=0;
+                previousSource=source; previousDrawTime=now;trailClock=0;
+                strokeDirection=game.PlayerFacing;
+            }
+            // Age the trace in pose time. Contact hitstop freezes both the native skeleton and its wake.
+            bool held=plan.ContactOccurred && Mathf.Abs(source-previousSource)<.00001f;
+            if(!held) trailClock+=Math.Max(0,now-previousDrawTime);
+            previousSource=source;previousDrawTime=now;
+            float lifetime=heavy?.15f:style==Stroke.Hook?.116f:.075f;
+            while(pointCount>0 && trailClock-times[0]>lifetime) RemoveOldPoint();
+            Vector3 tip=limb.position;
+            Vector3 forward=game.PlayerFacing.normalized;
+            if(pointCount>0 && !held)
+            {
+                Vector3 delta=tip-points[pointCount-1];
+                if(delta.sqrMagnitude>.00008f)
+                    strokeDirection=Vector3.Slerp(forward,delta.normalized,.45f).normalized;
+            }
+            if(pointCount==0 || (!held && (tip-points[pointCount-1]).sqrMagnitude>.000016f))
+            {
+                if(pointCount==points.Length) RemoveOldPoint();
+                points[pointCount]=tip;times[pointCount++]=trailClock;TrailSamples++;
+            }
+            float ready=heavy?motion.heavyKickChamberTime:Mathf.Lerp(poseTimes.x,poseTimes.y,.53f);
+            float extension=Mathf.InverseLerp(ready,poseTimes.y,source);
+            float fade=1-Mathf.SmoothStep(0,1,recovery/followThrough);
+            float opacity=(.48f+.52f*extension)*fade;
+            Color color=StrokeColors[(int)style];color.a=opacity;
+            EnsureStrokeRenderers();
+            var render=strokeRenderers[(int)style];
+            var across=Vector3.Cross(Vector3.up,forward);
+            across=style==Stroke.Jab?Vector3.up*.72f+across*.28f:
+                style==Stroke.Hook?across+Vector3.up*.52f:-across+Vector3.up*.78f;
+            across=Vector3.ProjectOnPlane(across,strokeDirection);
+            if(across.sqrMagnitude<.0001f) across=Vector3.ProjectOnPlane(Vector3.up,strokeDirection);
+            if(across.sqrMagnitude<.0001f) across=Vector3.ProjectOnPlane(Vector3.right,strokeDirection);
+            // Mesh local +X ends at the physical hand/heel; local Y spreads the corresponding crescent.
+            render.transform.SetPositionAndRotation(tip,Quaternion.LookRotation(Vector3.Cross(strokeDirection,across),across));
+            render.transform.localScale=Vector3.one*(.56f+.49f*extension)*Mathf.Lerp(.74f,1f,fade);
+            render.enabled=true;strokeTint.SetColor("_Tint",color);render.SetPropertyBlock(strokeTint);
+            ribbon.positionCount=pointCount;
+            ribbon.startWidth=.004f;ribbon.endWidth=(heavy?.092f:style==Stroke.Hook?.062f:.036f)*fade;
+            // LineRenderer packs vertex colors; keep RGB in [0,1] and carry HDR in the uniform.
+            // Otherwise brass HDR clips red and green together and turns the trail lemon-yellow.
+            float ribbonGain=Mathf.Max(1f,Mathf.Max(color.r,Mathf.Max(color.g,color.b)));
+            if(ribbonTint==null)ribbonTint=new MaterialPropertyBlock();
+            Color uniform=ink.GetColor("_Tint");
+            uniform.r*=ribbonGain;uniform.g*=ribbonGain;uniform.b*=ribbonGain;
+            ribbonTint.SetColor("_Tint",uniform);ribbon.SetPropertyBlock(ribbonTint);
+            ribbon.startColor=new Color(color.r/ribbonGain,color.g/ribbonGain,color.b/ribbonGain,0);
+            ribbon.endColor=new Color(color.r/ribbonGain,color.g/ribbonGain,color.b/ribbonGain,opacity*.81f);
+            for(int i=0;i<pointCount;i++) ribbon.SetPosition(i,points[i]);
+        }
+
+        static Mesh MakeStroke(Stroke style)
+        {
+            var vertices=new List<Vector3>();var colors=new List<Color>();var tris=new List<int>();
+            int strands=style==Stroke.Jab?3:2;
+            const int segments=15;
+            for(int strand=0;strand<strands;strand++)
+            {
+                int first=vertices.Count;
+                for(int i=0;i<=segments;i++)
+                {
+                    float t=i/(float)segments, back=1-t;
+                    Vector2 center,tangent;
+                    float width;
+                    if(style==Stroke.Jab)
+                    {
+                        float side=strand==0?0:strand==1?-1:1;
+                        center=new Vector2(-back*(strand==0?.40f:.27f),side*(.036f+back*.021f));
+                        tangent=Vector2.right;width=strand==0?.021f:.010f;
+                    }
+                    else
+                    {
+                        bool kick=style==Stroke.Martelo;
+                        float angle=back*(kick?2.12f:1.77f),r=(kick?.40f:.29f)+(strand==0?0:.070f);
+                        float cs=Mathf.Cos(angle),sn=Mathf.Sin(angle);
+                        center=new Vector2(-r*sn,r*(1-cs)+(strand==0?0:.032f)*Mathf.Sin(t*Mathf.PI));
+                        tangent=new Vector2(cs,-sn);
+                        width=strand==0?(kick?.050f:.040f):.012f;
+                    }
+                    float taper=Mathf.Pow(Mathf.Max(0,Mathf.Sin(t*Mathf.PI)),.60f);
+                    var n=new Vector2(-tangent.y,tangent.x)*width*taper;
+                    vertices.Add(center-n);vertices.Add(center+n);
+                    float gain=strand==0?1f:1.24f;
+                    var inkColor=new Color(gain,gain,gain,(.29f+.70f*t)*(strand==0?1f:.78f));
+                    colors.Add(inkColor);colors.Add(inkColor);
+                    if(i==0)continue;
+                    int k=first+2*(i-1);
+                    tris.Add(k);tris.Add(k+1);tris.Add(k+2);tris.Add(k+1);tris.Add(k+3);tris.Add(k+2);
+                }
+            }
+            var mesh=new Mesh{name=style+"_StrikeWake",vertices=vertices.ToArray(),colors=colors.ToArray(),triangles=tris.ToArray()};
+            mesh.RecalculateBounds();return mesh;
+        }
+
+        void RemoveOldPoint()
+        {
+            pointCount--;
+            Array.Copy(points,1,points,0,pointCount);Array.Copy(times,1,times,0,pointCount);
+        }
+
+        static Mesh MakeGuardEcho()
+        {
+            const int segments=22;
+            var vertices=new Vector3[2*(segments+1)*2];
+            var indices=new int[2*segments*6];
+            var colors=new Color[vertices.Length];
+            for(int arc=0;arc<2;arc++)
+            {
+                for(int i=0;i<=segments;i++)
+                {
+                    float t=i/(float)segments;
+                    float angle=arc*Mathf.PI+.23f+t*2.48f;
+                    var radial=new Vector3(Mathf.Cos(angle),Mathf.Sin(angle),0);
+                    int k=2*(arc*(segments+1)+i);
+                    vertices[k]=radial*.94f;vertices[k+1]=radial*(.94f+.038f*Mathf.Sin(t*Mathf.PI));
+                    colors[k]=colors[k+1]=Color.white;
+                    if(i==segments) continue;
+                    int j=6*(arc*segments+i);
+                    indices[j]=k;indices[j+1]=k+1;indices[j+2]=k+2;
+                    indices[j+3]=k+1;indices[j+4]=k+3;indices[j+5]=k+2;
+                }
+            }
+            var mesh=new Mesh{name="GuardEchoThreads",vertices=vertices,colors=colors,triangles=indices};
+            mesh.RecalculateBounds();return mesh;
+        }
+
+        static Mesh MakeStarburst(int count,float breadth)
+        {
+            var positions=new Vector3[count*6];
+            var colors=new Color[count*6];
+            var indices=new int[count*6];
+            for(int i=0;i<count;i++)
+            {
+                float a=Mathf.PI*2*i/count + .07f*Mathf.Sin(i*4);
+                var d=new Vector3(Mathf.Cos(a),Mathf.Sin(a)*.85f,0);
+                var n=new Vector3(-d.y,d.x,0);
+                int k=i*6;
+                float end=i==0?1.55f:(i%2==0?.93f:.59f);
+                positions[k]=d*.09f;
+                positions[k+1]=d*.28f+n*breadth*(i%2==0?.072f:.043f);
+                positions[k+2]=d*end;
+                positions[k+3]=d*.20f-n*.04f;
+                positions[k+4]=positions[k+1]; positions[k+5]=positions[k+2];
+                for(int j=0;j<6;j++){colors[k+j]=Color.white;indices[k+j]=k+j;}
+            }
+            var mesh=new Mesh { name="ContactInk"+count,vertices=positions,colors=colors,triangles=indices };
+            mesh.RecalculateBounds(); return mesh;
+        }
+
+        static AudioClip MakeSound(int kind, float register = 1, float tail = 1)
+        {
+            const int rate=24000;
+            int samples=(int)(rate*(kind==3?.43f*tail:kind==1?.20f:.145f));
+            var data=new float[samples];
+            var noise=new System.Random(82+kind);
+            for(int i=0;i<samples;i++)
+            {
+                float t=i/(float)rate, tap=(float)(noise.NextDouble()*2-1)*Mathf.Exp(-t*145);
+                double wave;
+                if(kind==1) wave=(Math.Sin(t*4207)+.48*Math.Sin(t*6861)+.31*Math.Sin(t*9563))*Math.Exp(-22*t)*.45;
+                else if(kind==2) wave=Math.Sin(2*Math.PI*(78*t+2.4*(1-Math.Exp(-30*t))))*Math.Exp(-30*t)*.75;
+                else if(kind==3) wave=(Math.Sin(t*register*2610)+.58*Math.Sin(t*register*3915)+.35*Math.Sin(t*register*5220))*Math.Exp(-13*t/tail)*.38;
+                else wave=(Math.Sin(t*1379)+.45*Math.Sin(t*3493))*Math.Exp(-54*t)*.65;
+                data[i]=Mathf.Clamp((float)(wave+.32*tap),-.94f,.94f)*Mathf.Min(1,t/.0015f)*Mathf.Min(1,(samples-1-i)/100f);
+            }
+            var clip=AudioClip.Create(new[]{"Wood knock","Cymbal tap","Snare shell","Defeat chord"}[kind],samples,1,rate,false);
+            clip.SetData(data,0);return clip;
+        }
+
+        // Short attack-specific layer. Existing puppet material and heavy low body stay audible.
+        static AudioClip MakeKnuckleTransient(bool heavy)
+        {
+            const int rate=44100;
+            float duration=heavy?.145f:.085f;
+            var pcm=new float[Mathf.CeilToInt(rate*duration)];
+            var random=new System.Random(heavy?872:871);
+            float previous=0;
+            for(int i=0;i<pcm.Length;i++)
+            {
+                float t=i/(float)rate, noise=(float)random.NextDouble()*2-1;
+                float crisp=noise-previous;previous=noise;
+                float attack=Mathf.Min(1,t/.0014f), release=Mathf.Clamp01((duration-t)/.009f);
+                float click=crisp*Mathf.Exp(-t*(heavy?135:210))*(heavy?.15f:.22f);
+                float body=Mathf.Sin(2*Mathf.PI*((heavy?225f:485f)*t))*Mathf.Exp(-t*(heavy?43:68));
+                float bronze=Mathf.Sin(2*Mathf.PI*(heavy?720f:1235f)*t)*Mathf.Exp(-t*53)*.17f;
+                pcm[i]=Mathf.Clamp((body*.47f+bronze+click)*attack*release,-.76f,.76f);
+            }
+            var clip=AudioClip.Create(heavy?"Bellstrike_HeavyKnock":"Bellstrike_LightTick",pcm.Length,1,rate,false);
+            clip.SetData(pcm,0);return clip;
+        }
+
+        void OnDestroy()
+        {
+            if(game) game.GameplayEvent -= OnEvent;
+            if(ink)Destroy(ink); if(strikeShape)Destroy(strikeShape);
+            if(cymbalShape)Destroy(cymbalShape); if(conductorShape)Destroy(conductorShape); if(guardEcho)Destroy(guardEcho);
+            foreach(var mesh in strokeMeshes)if(mesh)Destroy(mesh);
+            if(wood)Destroy(wood);if(brass)Destroy(brass);if(drum)Destroy(drum);if(cadence)Destroy(cadence);
+            if(cymbalRelease)Destroy(cymbalRelease);if(conductorRelease)Destroy(conductorRelease);
+            DisposeDirectionalSparks();
+            DisposeAccentWaves();
+            if(contactCore)Destroy(contactCore);if(lightKnuckle)Destroy(lightKnuckle);if(heavyKnuckle)Destroy(heavyKnuckle);
+        }
+    }
+}

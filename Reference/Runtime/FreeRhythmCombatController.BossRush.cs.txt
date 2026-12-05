@@ -1,0 +1,317 @@
+using System;
+using UnityEngine;
+
+namespace MidnightMusicRoom
+{
+    public sealed partial class FreeRhythmCombatController
+    {
+        bool TryBeginBossRush(FreeEnemy enemy, int beat)
+        {
+            if (!enemy.IsBoss || enemy.PhraseStep != 0 || BossRecoveryRemaining(enemy)>0 || enemy.PuppetMotion == null ||
+                !enemy.PuppetMotion.NativeRushReady || !HasCombatLineTo(enemy)) return false;
+            Vector3 offset = Vector3.ProjectOnPlane(PlayerPosition - enemy.Root.position, Vector3.up);
+            if (offset.magnitude > 5.4f) return false;
+            enemy.BossRushPhase = 1;
+            enemy.RushStartedAt = localTime;
+            enemy.RushLaunchBeat = beat + 2;
+            ResetBossRushContact(BossCadence(enemy));
+            enemy.RushDirection = Vector3.ProjectOnPlane(enemy.Root.forward,Vector3.up).normalized;
+            enemy.RushDistance = Mathf.Clamp(offset.magnitude + .6f, 1.8f, 5.5f);
+            enemy.RushDistanceConsumed = enemy.BossRushTravel = 0;
+            enemy.RushHitConsumed = false;
+            enemy.Telegraphing = enemy.HeavyStrike = true;
+            enemy.TelegraphStartBeat = beat;
+            enemy.ResolveBeat = enemy.RushLaunchBeat;
+            enemy.NextAttackBeat = enemy.RushLaunchBeat + 4;
+            enemy.PuppetMotion.SelectStrike(false, false);
+            enemy.PuppetMotion.SetRushMotion(1, 0);
+            if (!enemy.RushLane) enemy.RushLane = BossRushLanePresentation.Create(enemy.Root);
+            enemy.Warning.enabled = false; // The directional score lane is the actual rush warning, not a radial damage circle.
+            audioSystem.KnockAt(enemy.Root.position);
+            GameplayEvent?.Invoke("BossRushWarning");
+            return true;
+        }
+
+        bool TickBossRush(FreeEnemy enemy, float deltaTime)
+        {
+            if (!enemy.IsBoss || enemy.PuppetMotion == null || !enemy.PuppetMotion.NativeRushReady) return false;
+            if (!enemy.IsAlive || Rules.Dead || Rules.Won)
+            { CancelBossRush(enemy);ClearBossRushFollowup(BossCadence(enemy));return true; }
+            if (enemy.BossRushPhase == 0)
+            {
+                enemy.PuppetMotion.SetRushMotion(0, 0);
+                enemy.PuppetMotion.SetDuelLocomotion(false,false);
+                // Physical recoil must finish even when a wall blocks the player sightline.
+                if(enemy.PushPending)return false;
+                return TickBossDuelMovement(enemy,deltaTime);
+            }
+
+            if (enemy.BossRushPhase == 1)
+            {
+                if (!enemy.Telegraphing || enemy.HurtAt > enemy.RushStartedAt)
+                { CancelBossRush(enemy);BeginBossRecovery(enemy,true,BossAttackEndReason.Interrupted);return true; }
+                double lockAt = SongAt(enemy.RushLaunchBeat - 1);
+                if (Clock.AudioElapsed < lockAt && HasCombatLineTo(enemy))
+                {
+                    Vector3 offset = Vector3.ProjectOnPlane(PlayerPosition - enemy.Root.position, Vector3.up);
+                    if (offset.sqrMagnitude > .001f)
+                        enemy.Root.rotation=Quaternion.RotateTowards(enemy.Root.rotation,Quaternion.LookRotation(offset),240*deltaTime);
+                    enemy.RushDirection=Vector3.ProjectOnPlane(enemy.Root.forward,Vector3.up).normalized;
+                    enemy.RushDistance = Mathf.Clamp(offset.magnitude + .6f, 1.8f, 5.5f);
+                }
+                enemy.Root.rotation = Quaternion.LookRotation(enemy.RushDirection);
+                enemy.PuppetMotion.SetRushMotion(1, Clock.AudioElapsed >= lockAt ? 1 : 0);
+                float progress = Mathf.Clamp01((float)((Clock.AudioElapsed - SongAt(enemy.TelegraphStartBeat)) /
+                    Math.Max(.001, SongAt(enemy.RushLaunchBeat) - SongAt(enemy.TelegraphStartBeat))));
+                enemy.RushLane.Show(enemy.Root.position, enemy.RushDirection, enemy.RushDistance, enemy.Body.radius + body.radius + .18f, progress, Clock.Phase);
+                if (Clock.AudioElapsed < SongAt(enemy.RushLaunchBeat)) return true;
+                enemy.BossRushPhase = 2;
+                enemy.Telegraphing = false;
+                enemy.Warning.enabled = false;
+                enemy.RushDashAt = Clock.AudioElapsed;
+                // The visible remaining lane and hand cue persist until actual physical contact.
+                GameplayEvent?.Invoke("BossRushStarted");
+            }
+
+            var contactState=BossCadence(enemy);
+            if(contactState.RushContactPending)
+            {
+                enemy.PuppetMotion.SetRushMotion(2,(float)(contactState.RushContactAt-enemy.RushDashAt));
+                TryResolveBossRushContact(enemy,contactState);
+                return true; // Already touching: never move farther while accepting the original late-E allowance.
+            }
+            double duration = musicTrack.Interval(enemy.RushLaunchBeat);
+            float t = Mathf.Clamp01((float)((Clock.AudioElapsed - enemy.RushDashAt) / duration));
+            float requested = enemy.RushDistance * t - enemy.RushDistanceConsumed;
+            enemy.RushDistanceConsumed = enemy.RushDistance * t; // Blocked distance is consumed, never banked for a later teleport.
+            bool wall = false;
+            while (requested > .0001f)
+            {
+                float step = Mathf.Min(.18f, requested);
+                Vector3 before = enemy.Root.position;
+                wall |= MoveBossOnGround(enemy, enemy.RushDirection, step);
+                enemy.BossRushTravel += Vector3.ProjectOnPlane(enemy.Root.position - before, Vector3.up).magnitude;
+                requested -= step;
+                float distance = Vector3.ProjectOnPlane(PlayerPosition - enemy.Root.position, Vector3.up).magnitude;
+                if (!enemy.RushHitConsumed && distance <= enemy.Body.radius + body.radius + .18f && HasCombatLineTo(enemy))
+                {
+                    enemy.RushHitConsumed = true;
+                    contactState.RushContactPending=true;contactState.RushContactWall=wall;
+                    contactState.RushContactAt=Clock.AudioElapsed;
+                    contactState.RushContactBeat=Clock.CurrentBeat;
+                    enemy.RushLane?.Hide();
+                    GameplayEvent?.Invoke("BossRushContactPending");
+                    TryResolveBossRushContact(enemy,contactState);
+                    return true; // Both immediate and late defenses use this same unique contact settlement.
+                }
+                if (wall || enemy.RushHitConsumed) break;
+            }
+            enemy.RushLane.Show(enemy.Root.position,enemy.RushDirection,
+                Mathf.Max(0,enemy.RushDistance-enemy.RushDistanceConsumed),enemy.Body.radius+body.radius+.18f,1,Clock.Phase);
+            enemy.PuppetMotion.SetRushMotion(2, (float)(Clock.AudioElapsed - enemy.RushDashAt));
+            if (t >= 1 || wall || enemy.RushHitConsumed)
+            {
+                bool missed = !enemy.RushHitConsumed;
+                if(missed && ResolvePrecisionDodge(enemy, enemy.RushLaunchBeat))BossCadence(enemy).RushResult=BossAttackEndReason.PerfectDodge;
+                CancelBossRush(enemy);
+                enemy.PhraseStep = 3;
+                enemy.SwingAt = -100; // A run does not borrow the previous punch's attack recovery clip.
+                if(wall) BossCadence(enemy).WallBrakeAt=Clock.AudioElapsed;
+                FinishBossRushSegment(enemy,wall,BossCadence(enemy).RushResult==BossAttackEndReason.None?BossAttackEndReason.Miss:BossCadence(enemy).RushResult);
+                if (missed) { enemy.StrikeFX?.Resolve(PuppetStrikeResult.Air); GameplayEvent?.Invoke("EnemyAttackMissed"); }
+                GameplayEvent?.Invoke(wall ? "BossRushBlocked" : "BossRushFinished");
+            }
+            return true;
+        }
+
+        // Prediction drives input/cue timing only. A counter is never awarded without a real
+        // collision (or the existing separately armed precise-dodge/miss path).
+        internal bool TryBossRushGuardTime(FreeEnemy enemy,out double at)
+        {
+            at=-1;
+            if(enemy==null || !enemy.IsAlive || !enemy.BossRushActive || !HasCombatLineTo(enemy) ||
+                !bossCadence.TryGetValue(enemy,out var s) || !s.Pending || s.Move!=BossMove.Rush)return false;
+            if(s.RushContactPending)
+            { at=s.RushContactAt;return Clock.AudioElapsed<=at+musicTrack.timingWindowSeconds+.000001; }
+            Vector3 delta=Vector3.ProjectOnPlane(PlayerPosition-enemy.Root.position,Vector3.up);
+            float along=Vector3.Dot(delta,enemy.RushDirection);
+            float across=(delta-enemy.RushDirection*along).magnitude;
+            float width=enemy.Body.radius+body.radius+.18f;
+            if(along<0 || across>width)return false;
+            // Intersect the actual radial body threshold, not merely the lane's front plane.
+            double advance=Math.Max(0,along-Math.Sqrt(Math.Max(0,width*width-across*across)));
+            double remaining=enemy.BossRushPhase==1?enemy.RushDistance:Math.Max(0,enemy.RushDistance-enemy.RushDistanceConsumed);
+            if(advance>remaining+.001)return false;
+            double speed=enemy.RushDistance/Math.Max(.001,musicTrack.Interval(enemy.RushLaunchBeat));
+            at=(enemy.BossRushPhase==1?SongAt(enemy.RushLaunchBeat):Clock.AudioElapsed)+advance/Math.Max(.1,speed);
+            return true;
+        }
+
+        bool TrySubmitBossRushGuard(out bool accepted)
+        {
+            accepted=false;
+            var enemy=IncomingGuardEnemy();
+            if(enemy==null || !enemy.BossRushActive || !TryBossRushGuardTime(enemy,out double expected))return false;
+            var s=BossCadence(enemy);
+            if(s.RushGuardSerial==s.Serial)return true;
+            GameplayEvent?.Invoke("GuardAttempt");
+            double now=Clock.AudioElapsed;
+            if(Math.Abs(now-expected)>musicTrack.timingWindowSeconds)
+            { Feedback="Parry mistimed";GameplayEvent?.Invoke("ParryMiss");return true; }
+            // An actual button press near the prediction is merely a candidate. Recheck against
+            // this serial's physical contact; moving the target cannot turn it into an automatic shield.
+            s.RushGuardSerial=s.Serial;
+            s.RushGuardInputAt=now;
+            accepted=true;return true;
+        }
+
+        bool TryResolveBossRushContact(FreeEnemy enemy,BossCadenceState s)
+        {
+            if(!s.RushContactPending)return false;
+            double at=s.RushContactAt;int beat=s.RushContactBeat;bool wall=s.RushContactWall;
+            BossAttackEndReason result;
+            if(ResolvePrecisionDodge(enemy,enemy.RushLaunchBeat))
+            { result=BossAttackEndReason.PerfectDodge;enemy.StrikeFX?.Resolve(PuppetStrikeResult.Air); }
+            else if(s.RushGuardSerial==s.Serial && Math.Abs(s.RushGuardInputAt-at)<=musicTrack.timingWindowSeconds+.000001)
+            {
+                bool perfect=Math.Abs(s.RushGuardInputAt-at)<=Rules.PerfectWindow+.000001;
+                guardBeat=enemy.RushLaunchBeat;perfectGuardBeat=perfect?enemy.RushLaunchBeat:-1;
+                enemy.StaggerUntil=localTime+(float)musicTrack.Interval(enemy.RushLaunchBeat);
+                result=perfect?BossAttackEndReason.PerfectParry:BossAttackEndReason.Blocked;
+                OpenEcho(enemy,enemy.RushLaunchBeat);
+                enemy.StrikeFX?.Resolve(PuppetStrikeResult.Guarded);
+            }
+            else
+            {
+                // A roll already protecting actual body contact succeeds before the late-E wait can outlast its i-frames.
+                if (localTime >= invulnerableUntil && Clock.AudioElapsed <= at + musicTrack.timingWindowSeconds) return false;
+                result = ResolveStrikeDamage(enemy, enemy.Root.position, false);
+                if (result == BossAttackEndReason.Hit) enemy.BossRushHitCount++;
+                enemy.StrikeFX?.Resolve(result == BossAttackEndReason.Hit ? PuppetStrikeResult.Hit : PuppetStrikeResult.Air);
+            }
+            s.RushContactPending=false;s.RushResult=result;
+            CancelBossRush(enemy);enemy.PhraseStep=3;enemy.SwingAt=-100;
+            FinishBossRushSegment(enemy,wall,result,at,beat);
+            if(wall) s.WallBrakeAt=Clock.AudioElapsed;
+            GameplayEvent?.Invoke(wall?"BossRushBlocked":"BossRushFinished");return true;
+        }
+
+        static void ResetBossRushContact(BossCadenceState s)
+        {
+            s.RushContactPending=s.RushContactWall=false;s.RushContactAt=s.RushGuardInputAt=-1000;
+            s.RushGuardSerial=-1;s.RushContactBeat=-1;
+        }
+
+        // Rush -> brief brake -> one independently telegraphed ordinary strike -> full major recovery.
+        // Cooldowns belong to the actual rush ending; recovery belongs to the last committed segment.
+        void FinishBossRushSegment(FreeEnemy enemy,bool wall,BossAttackEndReason reason,double endedAt=-1,int endedBeat=-1)
+        {
+            var s=BossCadence(enemy);
+            if(!s.Pending)return;
+            bool canFollow=!wall && enemy.IsAlive && !Rules.Dead && !Rules.Won &&
+                (reason==BossAttackEndReason.Hit || reason==BossAttackEndReason.Miss) &&
+                Clock.AudioElapsed>=s.CounterProtectedUntil && localTime>=enemy.StaggerUntil &&
+                localTime>=enemy.KnockbackUntil && enemy.HurtAt<=enemy.RushStartedAt;
+            if(endedAt<0)endedAt=Clock.AudioElapsed;
+            if(endedBeat<0)endedBeat=Clock.CurrentBeat;
+            if(!canFollow){BeginBossRecovery(enemy,true,reason,endedAt,endedBeat);return;}
+            RecordBossAttackEnd(s,reason);s.Pending=false;
+            RecordBossMajorCooldown(enemy,s,BossMove.Rush,endedBeat);
+            s.RushComboRecoveryDue=true;
+            s.RushComboRecoverySeconds=musicTrack.Interval(Clock.CurrentBeat)*Math.Max(2,bossMajorRecoveryBeats-(BossPhase(enemy)==2?.5:0));
+            s.RushFollowupMove=BossPhase(enemy)==2?BossMove.Heavy:BossMove.Light;
+            s.RushFollowupReadyAt=endedAt+musicTrack.Interval(endedBeat)*.5;
+            s.RushFollowupExpiresAt=s.RushFollowupReadyAt+musicTrack.Interval(Clock.CurrentBeat)*2;
+            s.RushFollowupPending=true;s.RushFollowupActive=false;
+            s.RepositionQueued=s.Repositioning=s.EscapeQueued=false;s.StepRemaining=0;
+            // Release only this rush's reservation, never a later gate earned by player damage.
+            if(enemy.NextAttackBeat==enemy.RushLaunchBeat+4)enemy.NextAttackBeat=Clock.CurrentBeat+1;
+            GameplayEvent?.Invoke("BossRushFollowupQueued");
+        }
+
+        bool BossRushFollowupInRange(FreeEnemy enemy,BossCadenceState s) =>
+            Vector3.Distance(PlayerPosition,enemy.Root.position)<=
+                (s.RushFollowupMove==BossMove.Heavy?2.7f:2.3f) && HasCombatLineTo(enemy);
+
+        void RefreshBossRushFollowup(FreeEnemy enemy,BossCadenceState s)
+        {
+            if(!s.RushFollowupPending)return;
+            if(!enemy.IsAlive || Rules.Dead || Rules.Won){ClearBossRushFollowup(s);return;}
+            if(Clock.AudioElapsed>s.RushFollowupExpiresAt || Clock.AudioElapsed<s.CounterProtectedUntil ||
+                enemy.HurtAt>enemy.RushStartedAt || localTime<enemy.StaggerUntil || localTime<enemy.KnockbackUntil ||
+                enemy.PushPending || (Clock.AudioElapsed>=s.RushFollowupReadyAt && !BossRushFollowupInRange(enemy,s)))
+                CancelBossRushFollowup(enemy,s);
+        }
+
+        void CancelBossRushFollowup(FreeEnemy enemy,BossCadenceState s)
+        {
+            // An already committed ordinary tail must finish through its own single settlement.
+            if(!s.RushFollowupPending)return;
+            s.RushFollowupPending=false;
+            PayBossRushComboRecovery(enemy,s,Clock.AudioElapsed,0);
+            GameplayEvent?.Invoke("BossRushFollowupCancelled");
+        }
+
+        void FinishBossRushFollowup(FreeEnemy enemy,BossCadenceState s,BossAttackEndReason reason)
+        {
+            double start=reason==BossAttackEndReason.Interrupted?Clock.AudioElapsed:Math.Min(Clock.AudioElapsed,s.ContactAt);
+            double nativeTail=enemy.PuppetMotion!=null?Math.Max(0,enemy.PuppetMotion.SelectedEndTime-enemy.PuppetMotion.SelectedContactTime):0;
+            if (reason == BossAttackEndReason.Miss) s.MissedFinisherSerial = s.Serial;
+            RecordBossAttackEnd(s,reason);s.Pending=false;s.RushFollowupActive=false;s.PhraseFinished=false;
+            enemy.PhraseStep=3;enemy.NextAttackBeat=Math.Max(enemy.NextAttackBeat,Clock.CurrentBeat+1);
+            PayBossRushComboRecovery(enemy,s,start,nativeTail);
+            GameplayEvent?.Invoke("BossRushComboFinished");
+        }
+
+        void PayBossRushComboRecovery(FreeEnemy enemy,BossCadenceState s,double start,double nativeTail)
+        {
+            if(!s.RushComboRecoveryDue)return;
+            s.RushComboRecoveryDue=false; // Clear before callbacks: the obligation is paid exactly once.
+            s.RecoveryUntil=Math.Max(s.RecoveryUntil,start+Math.Max(s.RushComboRecoverySeconds,nativeTail));
+            s.RepositionQueued=true;
+            enemy.NextAttackBeat=Math.Max(enemy.NextAttackBeat,Clock.CurrentBeat+1);
+            GameplayEvent?.Invoke("BossRecoveryStarted");
+        }
+
+        static void ClearBossRushFollowup(BossCadenceState s)
+        {
+            s.RushFollowupPending=s.RushFollowupActive=s.RushComboRecoveryDue=false;
+        }
+
+        // CharacterController supplies contact resolution; the sweep also stops before narrow walls at a long frame.
+        bool MoveBossOnGround(FreeEnemy enemy, Vector3 direction, float distance)
+        {
+            if (distance <= 0 || !enemy.Body.enabled) return false;
+            float allowed=BossGroundTravelAllowance(enemy,direction,distance);
+            enemy.Body.Move(direction * allowed + Vector3.down * .015f);
+            return allowed < distance - .001f;
+        }
+
+        float BossGroundTravelAllowance(FreeEnemy enemy,Vector3 direction,float distance)
+        {
+            Vector3 centre = enemy.Root.TransformPoint(enemy.Body.center);
+            float radius = enemy.Body.radius;
+            float half = Mathf.Max(0, enemy.Body.height * .5f - radius);
+            float allowed = distance;
+            foreach (var hit in Physics.CapsuleCastAll(centre + Vector3.up * half, centre - Vector3.up * half,
+                radius * .95f, direction, distance + .025f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+            {
+                if (hit.collider == enemy.Body || hit.collider.transform.IsChildOf(enemy.Root) ||
+                    hit.collider == body || hit.collider.transform.IsChildOf(PlayerRoot) || hit.normal.y > .7f) continue;
+                allowed = Mathf.Min(allowed, Mathf.Max(0, hit.distance - .025f));
+            }
+            return allowed;
+        }
+
+        void CancelBossRush(FreeEnemy enemy)
+        {
+            enemy.BossRushPhase = 0;
+            enemy.Telegraphing = false;
+            enemy.ResolveBeat = -1;
+            enemy.Warning.enabled = false;
+            enemy.RushLane?.Hide();
+            enemy.PuppetMotion?.SetRushMotion(0, 0);
+            if(bossCadence.TryGetValue(enemy,out var s))ResetBossRushContact(s);
+        }
+    }
+}

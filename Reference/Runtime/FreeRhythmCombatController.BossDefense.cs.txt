@@ -1,0 +1,392 @@
+using System;
+using UnityEngine;
+using MidnightMusicRoom.Core;
+
+namespace MidnightMusicRoom
+{
+    public sealed partial class FreeRhythmCombatController
+    {
+        [Header("Boss defensive exchange — existing Boxing and normal light strike")]
+        public bool bossDefenseEnabled=true;
+        [Min(6)] public int bossGuardCooldownBeats=10;
+        [Range(.1f,.25f)] public float bossGuardRaiseSeconds=.12f;
+
+        public bool BossGuardActive(FreeEnemy e)=>e!=null && e.IsBoss && e.IsAlive &&
+            bossCadence.TryGetValue(e,out var s) && s.Guarding && Clock.AudioElapsed<s.GuardUntil;
+        public bool BossRipostePending(FreeEnemy e)=>e!=null && e.IsBoss &&
+            bossCadence.TryGetValue(e,out var s) && s.RiposteQueued;
+        public int BossGuardCount(FreeEnemy e)=>e!=null && bossCadence.TryGetValue(e,out var s)?s.GuardCount:0;
+        float BossGuardPosePhase(FreeEnemy e)=>BossGuardActive(e)?
+            Mathf.Clamp01((float)((Clock.AudioElapsed-BossCadence(e).GuardStartedAt)/bossGuardRaiseSeconds)):0;
+
+        bool BossDefenseLocked(FreeEnemy e,BossCadenceState s)=>!e.IsAlive || Rules.Dead || Rules.Won ||
+            e.Telegraphing || e.Slam.Active || e.BossRushActive || e.PushPending || beatHitTarget==e ||
+            localTime<e.StaggerUntil || localTime<e.KnockbackUntil ||
+            localTime-e.HurtAt<e.LightReactionDuration+.03f ||
+            (e.UppercutReaction && e.PuppetMotion!=null && localTime-e.HurtAt<e.PuppetMotion.HeavyHitDuration) ||
+            Clock.AudioElapsed<s.CounterProtectedUntil || BossRecoveryRemaining(e)>0;
+
+        sealed partial class BossCadenceState
+        {
+            public float PoiseBrokeAt, PoiseBreakUntil;
+            public bool BrokenLeft;
+        }
+
+        bool HasRecentBossPressure(BossCadenceState s) =>
+            s.GuardPressure >= 3 && Clock.AudioElapsed - s.GuardPressureAt <= 6 * musicTrack.Interval(Clock.CurrentBeat);
+
+        bool InBossGuardCone(FreeEnemy enemy)
+        {
+            Vector3 toPlayer = Vector3.ProjectOnPlane(PlayerPosition - enemy.Root.position, Vector3.up);
+            return toPlayer.sqrMagnitude > .001f && Vector3.Dot(enemy.Root.forward, toPlayer.normalized) >= .5f;
+        }
+
+        // Chosen at an ordinary decision boundary from past exchanges, never from the player's queued input.
+        bool TryBeginBossGuard(FreeEnemy e,int beat)
+        {
+            if(!bossDefenseEnabled || !referenceGroundCombat || e==null || !e.IsBoss ||
+                e.PuppetMotion==null || e.PuppetMotion.lightAttackClip==null)return false;
+            var s=BossCadence(e);
+            if(s.RushFollowupPending || s.PhaseOpenerPending || airOwner==e || s.Guarding || s.RiposteQueued || s.Pending || s.Repositioning || beat<s.GuardReadyBeat ||
+                BossDefenseLocked(e,s) || !HasCombatLineTo(e))return false;
+            bool phrase=s.MotifStep==0 && s.CompletedPhrases>0 && s.CompletedPhrases%2==1 && s.GuardLastPhrase!=s.CompletedPhrases;
+            bool pressure=HasRecentBossPressure(s);
+            Vector3 toward=Vector3.ProjectOnPlane(PlayerPosition-e.Root.position,Vector3.up);
+            if((!phrase && !pressure) || toward.magnitude<.55f || toward.magnitude>2.8f ||
+                !InBossGuardCone(e))return false;
+            if(pressure)s.PressureResponses++;
+            s.PressureHits=0;s.BraceUntil=0;
+            s.Guarding=true;s.GuardStartedAt=Clock.AudioElapsed;s.GuardUntil=Clock.AudioElapsed+bossGuardRaiseSeconds+1.8*musicTrack.Interval(beat);
+            s.GuardReadyBeat=beat+Math.Max(6,bossGuardCooldownBeats);s.GuardLastPhrase=s.CompletedPhrases;s.GuardPressure=0;
+            s.RepositionQueued=s.EscapeQueued=s.Repositioning=false;s.StepRemaining=0;
+            e.PuppetMotion.SetDuelLocomotion(false,false);e.PuppetMotion.SetRushMotion(0,0);
+            GameplayEvent?.Invoke("BossGuardRaised");return true;
+        }
+
+        void RefreshBossDefense(FreeEnemy e,BossCadenceState s)
+        {
+            if(!s.Guarding && !s.RiposteQueued)return;
+            if(!bossDefenseEnabled || BossDefenseLocked(e,s)) { CancelBossDefense(e);return; }
+            if(s.Guarding && Clock.AudioElapsed>=s.GuardUntil)
+            { s.Guarding=false;e.PuppetMotion?.SetDefensiveGuard(false,0);GameplayEvent?.Invoke("BossGuardExpired"); }
+            if(s.RiposteQueued && (Clock.AudioElapsed>=s.RiposteExpiresAt || !HasCombatLineTo(e) ||
+                Vector3.ProjectOnPlane(PlayerPosition-e.Root.position,Vector3.up).magnitude>2.3f))
+            { s.RiposteQueued=false;GameplayEvent?.Invoke("BossRiposteCancelled"); }
+        }
+
+        void CommitBossGuardRiposte(FreeEnemy e,BossCadenceState s)
+        {
+            // The visible catch commits a normal, interruptible jab immediately. A queued intention
+            // used to disappear when the next ordinary O landed before the following OnBeat.
+            // Damage still waits at least one complete beat, with the existing tell/sector/defense rules.
+            if(!s.RiposteQueued || BossDefenseLocked(e,s) || !HasCombatLineTo(e))return;
+            int beat=Clock.CurrentBeat,resolve=beat+1;
+            double minimum=Clock.AudioElapsed+musicTrack.Interval(beat);
+            while(SongAt(resolve)<minimum-.000001)resolve++;
+            s.RiposteQueued=false;s.RiposteActive=true;s.Serial++;s.Move=BossMove.Light;s.Pending=true;
+            s.Previous=s.Last;s.Last=BossMove.Light;s.IsFollowup=false;s.Followup=false;
+            s.RepositionQueued=s.EscapeQueued=false;
+            e.PhraseStep=3;e.HeavyStrike=false;e.Telegraphing=true;e.TelegraphStartBeat=beat;
+            e.ResolveBeat=resolve;e.NextAttackBeat=Math.Max(e.NextAttackBeat,resolve+1);
+            e.PuppetMotion.SelectStrike(false,false);
+            BeginEnemyStrikeFacing(e);ShowAttackWarning(e,false);BeginBossOrdinaryTiming(e);
+            GameplayEvent?.Invoke("BossRiposteStarted");GameplayEvent?.Invoke("ParryReady");
+            audioSystem.KnockAt(e.Root.position);GameplayEvent?.Invoke("EnemyTelegraph");
+        }
+
+        void PoseBossExchange(FreeEnemy e)
+        {
+            var state = BossCadence(e);
+            if(airOwner==e)
+            {
+                var rig=e.PuppetMotion.modelAnimator;
+                if(rig && rig.isHuman)
+                {
+                    float age=Clock.CurrentBeat+(float)Clock.Phase-liftBeat;
+                    // The authored slam already translates the skeleton upwards. The airborne capsule
+                    // owns that travel here; keep the feet tucked close to its base through the hold.
+                    if(age>0 && airLeftFoot && airRightFoot)
+                    {
+                        float blend=Mathf.SmoothStep(0,1,age*2)*Mathf.SmoothStep(0,1,(4-age)*2);
+                        float ankle=Mathf.Min(airLeftFoot.position.y,airRightFoot.position.y);
+                        e.Visual.position+=Vector3.up*((e.Root.position.y+.20f-ankle)*blend);
+                    }
+                    // Open the entire span before the floor locks. On the release
+                    // beat, sweep both hands forward and down toward the marked notes.
+                    float spread=Mathf.SmoothStep(0,1,(age+.68f)/.82f);
+                    float throwPhase=Mathf.SmoothStep(0,1,(age-1.82f)/.28f);
+                    float weight=spread*Mathf.SmoothStep(0,1,(2.85f-age)/.45f);
+                    if(weight>0)
+                    {
+                        for(int side=-1;side<=1;side+=2)
+                        {
+                            Vector3 upper=Vector3.Lerp(new Vector3(side,.08f,-.12f),new Vector3(side*.46f,-.25f,.86f),throwPhase);
+                            Vector3 lower=Vector3.Lerp(new Vector3(side,.18f,.22f),new Vector3(side*.18f,-.52f,1),throwPhase);
+                            AimBossArm(rig,e.Root,side<0,upper,lower,weight);
+                        }
+                    }
+                }
+                return;
+            }
+            double now = Clock.AudioElapsed;
+            float beat = (float)musicTrack.Interval(Clock.CurrentBeat);
+            if(e.BossRushPhase==1 || e.BossRushPhase==2 || (e.Slam.Active && !e.Slam.ImpactConsumed))
+            {
+                PoseBossGroundMajor(e,now);
+                return;
+            }
+            if (localTime < state.PoiseBreakUntil)
+            {
+                // Let an authored launch or receiving animation keep control of the limbs.
+                if (!e.UppercutReaction || localTime - e.HurtAt >= e.PuppetMotion.HeavyHitDuration)
+                    PoseBossPoiseBreak(e, state);
+                return;
+            }
+            float pitch = 0, twist = 0, lift = 0, guard = 0, raised = 0, settle = 0, deflect = 0;
+            if (state.PressureRetreat && state.Repositioning && state.StepLength > 0)
+            {
+                float travel = 1 - Mathf.Clamp01(state.StepRemaining / state.StepLength);
+                float arc = 4 * travel * (1 - travel);
+                float crouch = Mathf.Clamp01((float)(state.StepStartsAt - now) / .12f);
+                lift = .34f * arc - .07f * Mathf.Sin(crouch * Mathf.PI);
+                pitch = -8 * arc;
+            }
+            else if (BossGuardActive(e)) guard = BossGuardPosePhase(e);
+            else if (state.RiposteActive)
+            {
+                guard = Mathf.Clamp01(1-(float)(now-state.GuardCaughtAt)/.18f);
+                pitch = -7 * guard;
+            }
+            else if (state.EndReason == BossAttackEndReason.PerfectParry && now < state.CounterProtectedUntil)
+                {
+                deflect = Mathf.Clamp01(1 - (float)(now-state.EndedAt)/.5f);
+                twist = (state.ParriedLeft ? -29 : 29) * deflect;
+            }
+            else if (state.MotifStep > 0 && NextLinkDelayed(state) && !state.Pending &&
+                     Clock.CurrentBeat < state.PhraseNotBeforeBeat)
+                raised = .85f;
+            else if (!state.Pending && state.Serial == state.MissedFinisherSerial &&
+                     state.EndReason == BossAttackEndReason.Miss && now < state.RecoveryUntil &&
+                     localTime - e.HurtAt > e.LightReactionDuration && now >= state.PhaseCueAt + beat * 2)
+            {
+                settle = Mathf.SmoothStep(0, 1, (float)(now-state.EndedAt)/.13f) *
+                         Mathf.SmoothStep(0, 1, (float)(state.RecoveryUntil-now)/(beat*.6f));
+            }
+            if (now >= state.PhaseCueAt && now < state.PhaseCueAt + beat * 2)
+                raised = Mathf.Sin(Mathf.PI * Mathf.Clamp01((float)(now-state.PhaseCueAt)/(beat*2)));
+            float brake = Mathf.Clamp01(1 - (float)(now-state.WallBrakeAt)/.42f);
+            pitch -= 14 * brake;
+            e.Visual.localPosition += Vector3.up * lift;
+            e.Visual.localRotation *= Quaternion.Euler(pitch, twist, 0);
+            if (guard <= 0 && raised <= 0 && settle <= 0 && deflect <= 0) return;
+            var animator = e.PuppetMotion.modelAnimator;
+            if (!animator || !animator.isHuman) return;
+            if (settle > 0)
+            {
+                var spine = animator.GetBoneTransform(HumanBodyBones.Spine);
+                if (spine) spine.rotation = Quaternion.AngleAxis(12 * settle, e.Root.right) * spine.rotation;
+                // Lower the pelvis while preserving both sampled ankle positions.
+                var hips = animator.GetBoneTransform(HumanBodyBones.Hips);
+                if (hips)
+                {
+                    Vector3 drop = Vector3.down * (.075f * settle);
+                    hips.position += drop;
+                    PlantBossFoot(animator, true, drop);
+                    PlantBossFoot(animator, false, drop);
+                }
+                AimBossForearm(animator, false, e.Root.TransformDirection(new Vector3(.16f,-1,.3f)), .85f*settle);
+                AimBossForearm(animator, true, e.Root.TransformDirection(new Vector3(-.16f,-1,.3f)), .7f*settle);
+                return;
+            }
+            if (deflect > 0)
+            {
+                AimBossForearm(animator, state.ParriedLeft, e.Root.TransformDirection(
+                    new Vector3(state.ParriedLeft ? -1 : 1,.2f,.25f)), deflect*.85f);
+                return;
+            }
+            if (guard > 0)
+            {
+                AimBossArm(animator,e.Root,true,new Vector3(-.48f,-.22f,.9f),new Vector3(.52f,1,.16f),guard);
+                AimBossArm(animator,e.Root,false,new Vector3(.48f,-.22f,.9f),new Vector3(-.52f,1,.16f),guard);
+                if(raised<=guard)return;
+            }
+            if(raised>0)AimBossForearm(animator,false,e.Root.TransformDirection(new Vector3(-.55f,1.6f,.28f)),raised);
+        }
+
+        void PoseBossPoiseBreak(FreeEnemy enemy, BossCadenceState state)
+        {
+            var rig = enemy.PuppetMotion.modelAnimator;
+            if (!rig || !rig.isHuman) return;
+            float duration = state.PoiseBreakUntil - state.PoiseBrokeAt;
+            float phase = Mathf.Clamp01((localTime - state.PoiseBrokeAt) / duration);
+            // The native hit takes the first frames. The last half beat is the visible rise.
+            float weight = Mathf.SmoothStep(0, 1, Mathf.InverseLerp(.05f, .22f, phase)) *
+                           Mathf.SmoothStep(0, 1, Mathf.InverseLerp(1, .73f, phase));
+            if (weight <= 0) return;
+
+            Transform root = enemy.Root;
+            float side = state.BrokenLeft ? -1 : 1;
+            var hips = rig.GetBoneTransform(HumanBodyBones.Hips);
+            if (hips)
+            {
+                Vector3 drop = Vector3.down * (.16f * weight);
+                hips.position += drop;
+                PlantBossFoot(rig, true, drop);
+                PlantBossFoot(rig, false, drop);
+            }
+            var spine = rig.GetBoneTransform(HumanBodyBones.Spine);
+            if (spine)
+                spine.rotation = Quaternion.AngleAxis(27 * weight, root.right) *
+                                 Quaternion.AngleAxis(side * 14 * weight, root.up) * spine.rotation;
+            // The struck arm falls away. The opposite hand braces in front of the thigh.
+            AimBossArm(rig, root, state.BrokenLeft, new Vector3(side * .72f, -.85f, -.22f),
+                       new Vector3(side * .27f, -1, -.12f), weight);
+            AimBossArm(rig, root, !state.BrokenLeft, new Vector3(-side * .42f, -.65f, .65f),
+                       new Vector3(side * .48f, -.85f, .30f), weight);
+        }
+
+        void PoseBossGroundMajor(FreeEnemy e,double now)
+        {
+            var rig=e.PuppetMotion.modelAnimator;
+            if(!rig || !rig.isHuman)return;
+            Transform root=e.Root;
+            if(e.Slam.Active)
+            {
+                float phase=Mathf.Clamp01((float)((now-e.Slam.StartTime)/(e.Slam.ImpactTime-e.Slam.StartTime)));
+                // Hold both fists above the crown, then give the authored downswing
+                // full control before the radial contact.
+                float raise=Mathf.SmoothStep(0,1,phase/.27f)*Mathf.SmoothStep(0,1,(.95f-phase)/.28f);
+                AimBossArm(rig,root,true,new Vector3(-.48f,1,.10f),new Vector3(.42f,.68f,-.5f),raise);
+                AimBossArm(rig,root,false,new Vector3(.48f,1,.10f),new Vector3(-.42f,.68f,-.5f),raise);
+                return;
+            }
+
+            float progress=(float)((now-SongAt(e.TelegraphStartBeat))/(SongAt(e.RushLaunchBeat)-SongAt(e.TelegraphStartBeat)));
+            float coil=Mathf.SmoothStep(0,1,progress/.34f);
+            if(e.BossRushPhase==2)coil*=Mathf.Clamp01(1-(float)(now-e.RushDashAt)/.13f);
+            if(coil<=0)return;
+            var spine=rig.GetBoneTransform(HumanBodyBones.Spine);
+            if(spine)spine.rotation=Quaternion.AngleAxis(32*coil,root.right)*Quaternion.AngleAxis(16*coil,root.forward)*
+                Quaternion.AngleAxis(-27*coil,root.up)*spine.rotation;
+            var hips=rig.GetBoneTransform(HumanBodyBones.Hips);
+            if(hips && e.BossRushPhase==1)
+            {
+                Vector3 drop=Vector3.down*(e.Body.height*.073f*coil);
+                hips.position+=drop;
+                PlantBossFoot(rig,true,drop);
+                PlantBossFoot(rig,false,drop);
+            }
+            AimBossArm(rig,root,true,new Vector3(-.45f,-.62f,.88f),new Vector3(-.04f,.16f,1),coil);
+            AimBossArm(rig,root,false,new Vector3(.8f,-.24f,-1),new Vector3(.4f,1,-.32f),coil);
+        }
+
+        static void AimBossArm(Animator rig,Transform root,bool left,Vector3 upperDirection,Vector3 lowerDirection,float weight)
+        {
+            if(weight<=0)return;
+            var upper=rig.GetBoneTransform(left?HumanBodyBones.LeftUpperArm:HumanBodyBones.RightUpperArm);
+            var elbow=rig.GetBoneTransform(left?HumanBodyBones.LeftLowerArm:HumanBodyBones.RightLowerArm);
+            if(!upper || !elbow)return;
+            Quaternion rotation=Quaternion.FromToRotation(elbow.position-upper.position,root.TransformDirection(upperDirection));
+            upper.rotation=Quaternion.Slerp(Quaternion.identity,rotation,weight)*upper.rotation;
+            AimBossForearm(rig,left,root.TransformDirection(lowerDirection),weight);
+        }
+
+        static void PlantBossFoot(Animator a, bool left, Vector3 pelvisDelta)
+        {
+            var thigh = a.GetBoneTransform(left ? HumanBodyBones.LeftUpperLeg : HumanBodyBones.RightUpperLeg);
+            var shin = a.GetBoneTransform(left ? HumanBodyBones.LeftLowerLeg : HumanBodyBones.RightLowerLeg);
+            var foot = a.GetBoneTransform(left ? HumanBodyBones.LeftFoot : HumanBodyBones.RightFoot);
+            if (!thigh || !shin || !foot) return;
+            Vector3 target = foot.position - pelvisDelta;
+            Quaternion sole = foot.rotation;
+            Vector3 axis = target - thigh.position;
+            float length = axis.magnitude;
+            if (length < .001f) return;
+            axis /= length;
+            Vector3 upper = shin.position - thigh.position;
+            Vector3 bend = Vector3.ProjectOnPlane(upper,axis);
+            if (bend.sqrMagnitude < .0001f) bend = Vector3.ProjectOnPlane(a.transform.forward,axis);
+            float along = (length*length + upper.sqrMagnitude - (foot.position-shin.position).sqrMagnitude)/(2*length);
+            Vector3 knee = axis*along + bend.normalized*Mathf.Sqrt(Mathf.Max(0,upper.sqrMagnitude-along*along));
+            thigh.rotation = Quaternion.FromToRotation(upper,knee) * thigh.rotation;
+            shin.rotation = Quaternion.FromToRotation(foot.position-shin.position,target-shin.position) * shin.rotation;
+            foot.rotation = sole;
+        }
+
+        static void AimBossForearm(Animator animator, bool left, Vector3 toward, float weight)
+        {
+            var forearm = animator.GetBoneTransform(left ? HumanBodyBones.LeftLowerArm : HumanBodyBones.RightLowerArm);
+            var hand = animator.GetBoneTransform(left ? HumanBodyBones.LeftHand : HumanBodyBones.RightHand);
+            if (!forearm || !hand) return;
+            Vector3 axis = hand.position - forearm.position;
+            if (axis.sqrMagnitude < .000001f) return;
+            forearm.rotation = Quaternion.Slerp(Quaternion.identity, Quaternion.FromToRotation(axis,toward),weight) * forearm.rotation;
+        }
+
+        void CancelBossDefense(FreeEnemy e)
+        {
+            if(e==null || !e.IsBoss || !bossCadence.TryGetValue(e,out var s))return;
+            s.Guarding=s.RiposteQueued=false;
+            e.PuppetMotion?.SetDefensiveGuard(false,0);
+        }
+
+        // The third actual light pays out as usual. Remember the exchange across the
+        // clip tail and optional Beat Hit, then respond at the first free decision.
+        bool NoteBossDefensePressure(FreeEnemy e, RhythmAttackPlan plan, bool opening)
+        {
+            if(!e.IsBoss) return false;
+            var s=BossCadence(e);
+            if(opening || !e.IsAlive || plan.Kind!=RhythmAttackKind.Light ||
+                plan.Variant==RhythmAttackVariant.PursuitKick || !InBossGuardCone(e))
+            {
+                s.GuardPressure=0;
+                CancelBossDefense(e);
+                return false;
+            }
+            double now=Clock.AudioElapsed;
+            double link=musicTrack.Interval(Clock.CurrentBeat)*2;
+            if(now-s.GuardPressureAt>link && !HasRecentBossPressure(s))s.GuardPressure=0;
+            s.GuardPressure=Math.Min(3,s.GuardPressure+1);
+            s.GuardPressureAt=now;
+            if(plan.Perfect) { CancelBossDefense(e); return false; }
+            // An ordinary contact during the visible lift still deals damage. It cannot
+            // replace the lift with a fresh flinch before the arms have reached guard.
+            return BossGuardActive(e);
+        }
+
+        bool TryResolveBossGuard(FreeEnemy e,RhythmAttackPlan plan)
+        {
+            if(!BossGuardActive(e))return false;
+            var s=BossCadence(e);RefreshBossDefense(e,s);
+            // A linked O is still a light. Precision, heavy, flanking and earned counters pierce.
+            if(!s.Guarding || Clock.AudioElapsed<s.GuardStartedAt+bossGuardRaiseSeconds ||
+                plan.Kind!=RhythmAttackKind.Light || plan.Perfect || plan.Variant==RhythmAttackVariant.PursuitKick ||
+                Clock.AudioElapsed<s.CounterProtectedUntil ||
+                (CounterAvailable && counterOpening.Recipient==enemies.IndexOf(e)+1))return false;
+            Vector3 toward=Vector3.ProjectOnPlane(PlayerPosition-e.Root.position,Vector3.up);
+            if(!InBossGuardCone(e))return false;
+            int points=CombatPerformanceRules.PoiseDamage(plan.OnBeat,plan.Perfect,false,false);
+            performancePoise.TryGetValue(e,out int current);
+            if(current+points>=CombatPerformanceRules.PoiseLimit(false,true))return false;
+            // Timing and combo credit were already resolved. Preserve the original poise award (ordinary O currently adds zero).
+            performancePoise[e]=current+points;
+            s.GuardCount++;s.GuardCaughtAt=Clock.AudioElapsed;s.Guarding=false;s.RiposteQueued=true;
+            s.RiposteExpiresAt=Clock.AudioElapsed+musicTrack.Interval(Clock.CurrentBeat)*2;
+            s.ObserveUntil=Math.Max(s.ObserveUntil,Clock.AudioElapsed+.12);
+            e.PuppetMotion.SetDefensiveGuard(false,0);
+            Vector3 point=e.Root.position+Vector3.up*(e.Body.height*.62f)+toward.normalized*e.Body.radius;
+            var animator=e.PuppetMotion.modelAnimator;
+            if(animator && animator.isHuman)
+            {
+                var left=animator.GetBoneTransform(HumanBodyBones.LeftHand);var right=animator.GetBoneTransform(HumanBodyBones.RightHand);
+                if(left && right)point=(left.position+right.position)*.5f;
+            }
+            LastAttackDamage=0;LastImpactPoint=point;RecordPursuitContact(plan,e);
+            e.StrikeFX?.GuardIncoming(point,-toward.normalized);
+            chainHits=0; // Deflected contact breaks the string that would open a new Beat Hit.
+            Feedback="Guarded";GameplayEvent?.Invoke("BossGuarded");
+            CommitBossGuardRiposte(e,s);
+            return true;
+        }
+    }
+}

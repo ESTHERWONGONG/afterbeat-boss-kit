@@ -1,0 +1,272 @@
+using System;
+using UnityEngine;
+using MidnightMusicRoom.Core;
+
+namespace MidnightMusicRoom
+{
+    public sealed partial class FreeRhythmCombatController
+    {
+        [Header("Boss aerial bell volley")]
+        [Min(2)] public int bossAirPressureRounds = 3;
+        [Min(16)] public int bossAirCooldownBeats = 24;
+        const float AirHeight = 2.45f, AirTravel = 4.6f, NoteRadius = .95f;
+        const int NoteCount = 3;
+        sealed partial class BossCadenceState
+        {
+            public int AirHits, AirRounds, AirReadyBeat;
+            public double LastAirHit = -100, AirProbeAt;
+        }
+
+        FreeEnemy airOwner;
+        Vector3 airStart, airEnd;
+        int liftBeat;
+        bool notesLocked, notesReleased, notesResolved;
+        Transform volleyView, airLeftFoot, airRightFoot, airLeftHand, airRightHand;
+        MeshRenderer landingRing;
+        Transform landingPointer;
+        EnemyAttackScoreWarning landingScore;
+        BossVolleyPresentation volleyArt;
+        internal static Color AirLandingTint=>EnemyAttackScoreWarning.RedThreat;
+        double notesMarkedAt, notesReleasedAt;
+        internal bool TryGetAirLanding(out Vector3 point)
+        {
+            point=airEnd;
+            return airOwner!=null && HasStarted && !Paused && !Rules.Dead && !Rules.Won;
+        }
+        readonly Vector3[] noteCentres = new Vector3[NoteCount], noteSources = new Vector3[NoteCount];
+        readonly bool[] noteVisible = new bool[NoteCount];
+
+        void RecordAirPressure(BossCadenceState s, RhythmAttackPlan plan)
+        {
+            if (plan.Kind != RhythmAttackKind.Light) { s.AirHits=0; return; }
+            double now=Clock.AudioElapsed;
+            if (now-s.LastAirHit > 2*musicTrack.Interval(Clock.CurrentBeat)) s.AirHits=0;
+            s.LastAirHit=now;
+            if (++s.AirHits < 3) return;
+            s.AirHits=0;
+            s.AirRounds=Math.Min(s.AirRounds+1,Math.Max(2,bossAirPressureRounds));
+        }
+
+        bool TryBeginAirVolley(FreeEnemy enemy,BossCadenceState s,int beat)
+        {
+            if (Clock.AudioElapsed<s.AirProbeAt || s.AirRounds<Math.Max(2,bossAirPressureRounds) || beat<s.AirReadyBeat ||
+                beat<s.RepositionReadyBeat || beat<s.MajorReadyBeat || s.MotifStep!=0 || s.Pending ||
+                s.Repositioning || s.PhaseOpenerPending || !enemy.PuppetMotion || !enemy.PuppetMotion.bossJumpAttack ||
+                !BossCanReposition(enemy) || !HasCombatLineTo(enemy)) return false;
+            Vector3 away=Vector3.ProjectOnPlane(enemy.Root.position-PlayerPosition,Vector3.up);
+            if (away.magnitude>3.2f || away.sqrMagnitude<.01f) return false;
+            s.AirProbeAt=Clock.AudioElapsed+.4;
+            Vector3 start=enemy.Root.position;
+            for(int i=0;i<4;i++)
+            {
+                float angle=i<2?32:80;
+                Vector3 dir=Quaternion.AngleAxis(i%2==0?angle:-angle,Vector3.up)*away.normalized;
+                Vector3 end=ClampBossDuelTarget(enemy,start+dir*AirTravel);
+                if ((end-start).magnitude<3.3f || !FindVolleyFloor(enemy,end,out var floor) ||
+                    Mathf.Abs(floor.y-start.y)>.3f) continue;
+                end.y=floor.y+Mathf.Clamp(start.y-RouteGroundHeight(start),0,enemy.Body.skinWidth);
+                if (!AirPathClear(enemy,start,end)) continue;
+                airStart=start;airEnd=end;airOwner=enemy;
+                liftBeat=beat+1;
+                if(SongAt(liftBeat)-Clock.AudioElapsed<musicTrack.Interval(beat)*.65)liftBeat++;
+                s.AirRounds=s.AirHits=s.PressureHits=s.GuardPressure=0;
+                s.AirReadyBeat=liftBeat+4+Math.Max(16,bossAirCooldownBeats);
+                s.RepositionQueued=s.EscapeQueued=false;s.BraceUntil=0;
+                enemy.HeavyStrike=false;enemy.PuppetMotion.SetRushMotion(0,0);
+                enemy.PuppetMotion.SetDuelLocomotion(false,false);enemy.PuppetMotion.SelectStrike(true,true);
+                var rig=enemy.PuppetMotion.modelAnimator;
+                if(rig && rig.isHuman)
+                {
+                    airLeftFoot=rig.GetBoneTransform(HumanBodyBones.LeftFoot);
+                    airRightFoot=rig.GetBoneTransform(HumanBodyBones.RightFoot);
+                    airLeftHand=rig.GetBoneTransform(HumanBodyBones.LeftHand);
+                    airRightHand=rig.GetBoneTransform(HumanBodyBones.RightHand);
+                }
+                EnsureVolleyView(enemy);
+                volleyView.gameObject.SetActive(true);
+                landingRing.transform.position=new Vector3(end.x,floor.y+.035f,end.z);
+                landingRing.transform.localScale=new Vector3(enemy.Body.radius,1,enemy.Body.radius);
+                landingScore.DrawLandingCircle(landingRing,0);
+                landingPointer.position=end+Vector3.up*.36f;
+                audioSystem.KnockAt(start);GameplayEvent?.Invoke("BossAirStarted");
+                return true;
+            }
+            return false;
+        }
+
+        bool FindVolleyFloor(FreeEnemy enemy,Vector3 point,out Vector3 floor)
+        {
+            floor=point;
+            int count=Physics.RaycastNonAlloc(point+Vector3.up*.45f,Vector3.down,combatLineHits,.95f,
+                Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore);
+            if(count==combatLineHits.Length)return false;
+            float nearest=float.PositiveInfinity;
+            for(int i=0;i<count;i++)
+            {
+                var hit=combatLineHits[i];
+                if(hit.transform.IsChildOf(PlayerRoot)||hit.transform.IsChildOf(enemy.Root)||hit.distance>=nearest)continue;
+                floor=hit.point;nearest=hit.distance;
+                if(hit.normal.y<.8f)floor.y=float.PositiveInfinity;
+            }
+            return !float.IsInfinity(nearest)&&!float.IsInfinity(floor.y);
+        }
+
+        static Vector3 AirPosition(Vector3 from,Vector3 to,float beatAge)
+        {
+            float height=Mathf.SmoothStep(0,1,beatAge)*Mathf.SmoothStep(0,1,4-beatAge);
+            return Vector3.Lerp(from,to,Mathf.SmoothStep(0,1,beatAge/4))+Vector3.up*(height*AirHeight);
+        }
+
+        bool AirPathClear(FreeEnemy enemy,Vector3 start,Vector3 end)
+        {
+            var cc=enemy.Body;Vector3 last=start;
+            float radius=cc.radius*.95f,half=Mathf.Max(0,cc.height*.5f-cc.radius);
+            for(int i=1;i<=8;i++)
+            {
+                Vector3 next=AirPosition(start,end,i*.5f),delta=next-last;
+                Vector3 centre=enemy.Root.TransformPoint(cc.center)+(last-start);
+                int count=Physics.CapsuleCastNonAlloc(centre+Vector3.up*half,centre-Vector3.up*half,radius,
+                    delta.normalized,combatLineHits,delta.magnitude,Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore);
+                if(count==combatLineHits.Length)return false;
+                for(int j=0;j<count;j++)
+                {
+                    var hit=combatLineHits[j];
+                    if(hit.transform.IsChildOf(enemy.Root))continue;
+                    if(hit.normal.y>.8f && hit.point.y<=Mathf.Max(start.y,end.y)+.10f)continue;
+                    return false;
+                }
+                last=next;
+            }
+            return true;
+        }
+
+        void EnsureVolleyView(FreeEnemy enemy)
+        {
+            if(volleyView)return;
+            volleyView=new GameObject("Boss aerial bell volley").transform;
+            volleyView.SetParent(transform,true);
+            landingScore=enemy.Warning.GetComponent<EnemyAttackScoreWarning>();
+            landingRing=landingScore.CreateLandingCircle(volleyView);
+            // Keep the existing descending pointer legible even when the collision footprint
+            // is only a few pixels wide. The score itself stays at the true landing radius.
+            landingPointer=new GameObject("Landing direction").transform;
+            landingPointer.SetParent(volleyView,false);
+            var arrowInk=Mat("Landing direction red",new Color(1,.24f,.13f),1.1f);
+            for(int i=0;i<2;i++)
+            {
+                var stroke=new GameObject("Landing chevron").AddComponent<LineRenderer>();
+                stroke.transform.SetParent(landingPointer,false);
+                stroke.transform.localRotation=Quaternion.Euler(0,90*i,0);
+                stroke.sharedMaterial=arrowInk;stroke.useWorldSpace=false;stroke.positionCount=3;
+                stroke.startWidth=stroke.endWidth=.068f;stroke.numCornerVertices=2;
+                stroke.SetPositions(new[]{new Vector3(-.22f,.25f,0),Vector3.zero,new Vector3(.22f,.25f,0)});
+            }
+            volleyArt=volleyView.gameObject.AddComponent<BossVolleyPresentation>();
+            volleyArt.Initialize(NoteCount,NoteRadius);
+        }
+
+        void LockVolleyNotes(FreeEnemy enemy)
+        {
+            Vector3 axis=Vector3.ProjectOnPlane(airStart-PlayerPosition,Vector3.up).normalized;
+            if(axis.sqrMagnitude<.01f)axis=enemy.Root.forward;
+            for(int i=0;i<NoteCount;i++)
+            {
+                Vector3 target=PlayerPosition+axis*((i-1)*2.15f);
+                bool supported=FindVolleyFloor(enemy,target,out var floor);
+                noteVisible[i]=supported && HasCombatLineToPoint(floor,enemy.Root);
+                noteCentres[i]=(supported?floor:target)+Vector3.up*.045f;
+            }
+            notesMarkedAt=Clock.AudioElapsed;notesLocked=true;audioSystem.KnockAt(enemy.Root.position);
+            GameplayEvent?.Invoke("BossVolleyMarked");
+        }
+
+        bool ClearShardPath(FreeEnemy enemy,Vector3 from,Vector3 to)
+        {
+            Vector3 delta=to-from;
+            int count=Physics.RaycastNonAlloc(from,delta.normalized,combatLineHits,delta.magnitude,
+                Physics.DefaultRaycastLayers,QueryTriggerInteraction.Ignore);
+            if(count==combatLineHits.Length)return false;
+            for(int i=0;i<count;i++)
+            {
+                Transform target=combatLineHits[i].transform;
+                if(!target.IsChildOf(enemy.Root) && !target.IsChildOf(PlayerRoot))return false;
+            }
+            return true;
+        }
+
+        void TickAirVolley(FreeEnemy enemy)
+        {
+            if(!enemy.IsAlive || !enemy.Body.enabled) { EndAirVolley(false);return; }
+            float age=Clock.CurrentBeat+(float)Clock.Phase-liftBeat;
+            Vector3 look=Vector3.ProjectOnPlane((notesLocked?noteCentres[1]:PlayerPosition)-enemy.Root.position,Vector3.up);
+            if(look.sqrMagnitude>.01f)
+                enemy.Root.rotation=Quaternion.RotateTowards(enemy.Root.rotation,Quaternion.LookRotation(look),240*Time.unscaledDeltaTime);
+            landingScore.DrawLandingCircle(landingRing,(age+1)/5);
+            float hover=.10f*Mathf.Cos((float)Clock.Phase*2*Mathf.PI);
+            landingPointer.position=airEnd+Vector3.up*(.16f+(.23f+hover)*(1-Mathf.Clamp01(age-3)));
+            if(age<0)return;
+            Vector3 next=AirPosition(airStart,airEnd,age);
+            var flags=enemy.Body.Move(next-enemy.Root.position);
+            if((flags&(CollisionFlags.Sides|CollisionFlags.Above))!=0 &&
+                (next-enemy.Root.position).sqrMagnitude>.04f) {EndAirVolley(false);return;}
+            if(age>=1 && !notesLocked)LockVolleyNotes(enemy);
+            if(age>=2 && !notesReleased)
+            {
+                notesReleasedAt=Clock.AudioElapsed;notesReleased=true;
+                for(int i=0;i<NoteCount;i++)
+                {
+                    noteSources[i]=airLeftHand && airRightHand ? Vector3.Lerp(airLeftHand.position,airRightHand.position,i*.5f) :
+                        enemy.Root.position+Vector3.up*(enemy.Body.height*.75f)+enemy.Root.right*((i-1)*.22f);
+                    noteVisible[i]&=ClearShardPath(enemy,noteSources[i],noteCentres[i]);
+                }
+                audioSystem.KnockAt(enemy.Root.position);GameplayEvent?.Invoke("BossVolleyReleased");
+            }
+            if(notesLocked && ActiveCamera)
+                volleyArt.Draw(age,noteVisible,noteCentres,noteSources,NoteRadius,ActiveCamera);
+            if(notesLocked && !notesResolved && age>=3)
+            {
+                notesResolved=true;
+                double interval=musicTrack.Interval(Clock.CurrentBeat);
+                bool readable=Clock.AudioElapsed-notesMarkedAt>=1.5*interval && Clock.AudioElapsed-notesReleasedAt>=.55*interval;
+                for(int i=0;i<NoteCount;i++)
+                {
+                    Vector3 delta=PlayerPosition-noteCentres[i];delta.y=0;
+                    if(readable && noteVisible[i] && delta.sqrMagnitude<=NoteRadius*NoteRadius &&
+                        HasCombatLineToPoint(noteCentres[i],enemy.Root))
+                    {ApplyEnemyImpact(enemy,noteCentres[i],false);break;}
+                }
+                audioSystem.KnockAt(airEnd);GameplayEvent?.Invoke("BossVolleyImpact");
+            }
+            if(age>=4)EndAirVolley(true);
+        }
+
+        float AirClipTime(FreeEnemy enemy)
+        {
+            if(airOwner!=enemy)return -1;
+            float t=Clock.CurrentBeat+(float)Clock.Phase-liftBeat;
+            float contact=enemy.PuppetMotion.attackContactTime;
+            if(t<0)return Mathf.Lerp(0,.45f,Mathf.Clamp01(1+t));
+            if(t<3)return Mathf.Lerp(.45f,contact*.80f,Mathf.Clamp01(t*.55f));
+            return Mathf.Lerp(contact*.80f,contact,Mathf.Clamp01(t-3));
+        }
+
+        void EndAirVolley(bool landed)
+        {
+            var enemy=airOwner;
+            if(enemy==null)return;
+            airOwner=null;
+            airLeftFoot=airRightFoot=airLeftHand=airRightHand=null;
+            if(enemy.Body.enabled && enemy.Root.position.y>airStart.y+.03f)
+                enemy.Body.Move(Vector3.down*(enemy.Root.position.y-airStart.y+.08f));
+            if(volleyView)volleyView.gameObject.SetActive(false);
+            notesLocked=notesReleased=notesResolved=false;
+            var s=BossCadence(enemy);
+            s.RecoveryUntil=Math.Max(s.RecoveryUntil,Clock.AudioElapsed+musicTrack.Interval(Clock.CurrentBeat)*(landed?2:1));
+            s.RepositionReadyBeat=Math.Max(s.RepositionReadyBeat,Clock.CurrentBeat+Math.Max(8,bossRepositionCooldownBeats));
+            s.MajorReadyBeat=Math.Max(s.MajorReadyBeat,Clock.CurrentBeat+Math.Max(4,bossMajorSpacingBeats));
+            enemy.PuppetMotion?.SelectStrike(false,false);
+            if(landed)audioSystem.KnockAt(enemy.Root.position);
+            GameplayEvent?.Invoke(landed?"BossAirLanded":"BossAirInterrupted");
+        }
+    }
+}

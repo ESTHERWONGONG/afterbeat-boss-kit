@@ -1,0 +1,73 @@
+using System;
+using UnityEngine;
+namespace MidnightMusicRoom
+{
+ [DefaultExecutionOrder(21000)]
+ public sealed class BossClassEntrancePresentation:MonoBehaviour
+ {
+  FreeRhythmCombatController g; Camera cam; float fov,lastAge;bool impactDone;HumanPoseHandler poseHandler;HumanPose pose;
+  ParticleSystem dust;Material dustMaterial;Light shadowLight;Renderer[] bossSkins;UnityEngine.Rendering.ShadowCastingMode[] shadowModes;Vector3 startEye;Quaternion startLook;bool owned;
+  internal const float Duration=9.6f;
+  const float FallStart=4.2f;
+  internal const float FallStartSeconds=Duration*FallStart/10;
+  public int ImpactCount {get;private set;}
+  public int Shot {get;private set;}
+  public void Begin(FreeRhythmCombatController owner)
+  {
+   ResetPresentation();g=owner;cam=g.ActiveCamera;fov=cam.fieldOfView;startEye=cam.transform.position;startLook=cam.transform.rotation;
+   owned=true;lastAge=0;impactDone=false;ImpactCount=0;
+   var m=g.BossClassActor.PuppetMotion;
+   if(m&&m.modelAnimator&&m.modelAnimator.isHuman)poseHandler=new HumanPoseHandler(m.modelAnimator.avatar,m.modelAnimator.transform);
+   BuildDust();
+   bossSkins=g.BossClassActor.Root.GetComponentsInChildren<Renderer>(true);shadowModes=new UnityEngine.Rendering.ShadowCastingMode[bossSkins.Length];for(int i=0;i<bossSkins.Length;i++)shadowModes[i]=bossSkins[i].shadowCastingMode;
+   if(!shadowLight){var o=new GameObject("BossEntry_ShadowPass");o.transform.SetParent(transform);shadowLight=o.AddComponent<Light>();shadowLight.type=LightType.Spot;shadowLight.range=18;shadowLight.spotAngle=64;shadowLight.intensity=110;shadowLight.color=new Color(1,.75f,.48f);shadowLight.shadows=LightShadows.Soft;shadowLight.shadowBias=.04f;}
+   shadowLight.transform.position=new Vector3(63,4.8f,53.4f);shadowLight.transform.rotation=Quaternion.LookRotation(new Vector3(73,1.5f,53.4f)-shadowLight.transform.position);shadowLight.enabled=false;
+  }
+  void BuildDust()
+  {
+   if(dust)return;
+   var o=new GameObject("BossEntry_CC0_LandingDust");o.transform.SetParent(transform,false);dust=o.AddComponent<ParticleSystem>();dust.Stop(true,ParticleSystemStopBehavior.StopEmittingAndClear);
+   var main=dust.main;main.loop=false;main.playOnAwake=false;main.duration=3;main.startLifetime=new ParticleSystem.MinMaxCurve(1.1f,2.2f);main.startSize=new ParticleSystem.MinMaxCurve(.7f,1.8f);main.startSpeed=new ParticleSystem.MinMaxCurve(1.5f,3.2f);main.startColor=new Color(.55f,.47f,.37f,.60f);main.maxParticles=64;main.simulationSpace=ParticleSystemSimulationSpace.World;
+   var em=dust.emission;em.enabled=false;var sh=dust.shape;sh.enabled=true;sh.shapeType=ParticleSystemShapeType.Cone;sh.angle=78;sh.radius=.8f;
+   var col=dust.colorOverLifetime;col.enabled=true;var grad=new Gradient();grad.SetKeys(new[]{new GradientColorKey(Color.white,0),new GradientColorKey(Color.white,1)},new[]{new GradientAlphaKey(0,0),new GradientAlphaKey(1,.12f),new GradientAlphaKey(0,1)});col.color=grad;
+   var size=dust.sizeOverLifetime;size.enabled=true;size.size=new ParticleSystem.MinMaxCurve(1,AnimationCurve.Linear(0,.5f,1,2.5f));
+   dustMaterial=new Material(Resources.Load<Shader>("BossClassIntro/Dust"));dustMaterial.mainTexture=Resources.Load<Texture2D>("BossClassIntro/smoke");dust.GetComponent<ParticleSystemRenderer>().sharedMaterial=dustMaterial;
+  }
+  void LateUpdate()
+  {
+   if(!owned||g==null||!g.BossClassIntroActive)return;
+   float age=g.BossClassIntroAge,t=age/Duration*10;
+   var b=g.BossClassActor;var landing=FreeRhythmCombatController.BossClassLanding;
+   shadowLight.enabled=t>=2.4f&&t<FallStart;
+   if(t>=2.4f&&t<FallStart){b.Root.gameObject.SetActive(true);b.Root.position=new Vector3(67,1.5f,Mathf.Lerp(50,56,(t-2.4f)/1.8f));b.PuppetMotion.SamplePreset(0,0);}
+   for(int i=0;i<bossSkins.Length;i++)if(bossSkins[i])bossSkins[i].shadowCastingMode=t>=2.4f&&t<FallStart?UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly:shadowModes[i];
+   if(t>=FallStart)
+   {
+    b.Root.gameObject.SetActive(true);b.Root.rotation=Quaternion.LookRotation(Vector3.left);
+    float fall=Mathf.Clamp01((t-FallStart)/.8f);b.Root.position=landing+Vector3.up*(6*(1-fall*fall)+.035f);
+    b.PuppetMotion.SamplePreset(t<7.2f?2:0,t<5?Mathf.Lerp(1.15f,1.666667f,fall):Mathf.Lerp(1.666667f,3.7f,Mathf.Clamp01((t-5)/2.2f)));
+    if(t>=7.2f&&poseHandler!=null)
+    {
+     poseHandler.GetHumanPose(ref pose);float w=Mathf.SmoothStep(0,1,(t-7.2f)/.7f)*(1-Mathf.SmoothStep(0,1,(t-9.1f)/.9f));
+     for(int i=0;i<pose.muscles.Length;i++){string n=HumanTrait.MuscleName[i];if(n.Contains("Arm Down-Up"))pose.muscles[i]=Mathf.Lerp(pose.muscles[i],.18f,w);if(n.Contains("Forearm Stretch"))pose.muscles[i]=Mathf.Lerp(pose.muscles[i],.8f,w);if(n.Contains("Stretched"))pose.muscles[i]=Mathf.Lerp(pose.muscles[i],.8f,w);if(n.Contains("Arm Front-Back"))pose.muscles[i]=Mathf.Lerp(pose.muscles[i],.1f,w);}
+     for(int i=0;i<pose.muscles.Length;i++){var n=HumanTrait.MuscleName[i];if(n.StartsWith("Spine")||n.StartsWith("Chest")||n.Contains("Shoulder Down-Up"))pose.muscles[i]=Mathf.Lerp(pose.muscles[i],0,w);}
+     poseHandler.SetHumanPose(ref pose);
+    }
+   }
+   if(t>=5&&!impactDone){impactDone=true;ImpactCount++;dust.transform.SetPositionAndRotation(landing+Vector3.up*.15f,Quaternion.Euler(-90,0,0));dust.Emit(48);g.PresentBossClassLanding();}
+   if(dust&&age>lastAge)dust.Simulate(Mathf.Min(.1f,age-lastAge),true,false,true);lastAge=age;
+   Vector3 eye,look;float lens;
+   if(t<2.4f){Shot=1;float u=Mathf.SmoothStep(0,1,t/2.4f);eye=Vector3.Lerp(startEye,new Vector3(51.8f,-1.4f,53.4f),u);look=new Vector3(73,1,53.4f);lens=55;}
+   else if(t<FallStart){Shot=2;float u=(t-2.4f)/1.8f;eye=Vector3.Lerp(new Vector3(63,-.5f,52.6f),new Vector3(65,.1f,52.9f),u);look=new Vector3(73,2.5f,53.4f);lens=44;}
+   else if(t<7.2f){Shot=3;eye=new Vector3(57,-2.65f,51.6f);look=landing+Vector3.up*Mathf.Lerp(3.1f,1.4f,Mathf.Clamp01((t-FallStart)/1.0f));lens=58;}
+   else {Shot=4;eye=new Vector3(51.2f,-1.55f,54.6f);look=landing+Vector3.up*1.7f;lens=42;}
+   Quaternion q=Quaternion.LookRotation(look-eye);
+   if(t<.6f)q=Quaternion.Slerp(startLook,q,Mathf.SmoothStep(0,1,t/.6f));
+   if(t>9.1f){float u=Mathf.SmoothStep(0,1,(t-9.1f)/.9f);eye=Vector3.Lerp(eye,cam.transform.position,u);q=Quaternion.Slerp(q,cam.transform.rotation,u);lens=Mathf.Lerp(lens,fov,u);}
+   float impactAge=t-5;if(impactAge>=0&&impactAge<.3f)eye+=Vector3.up*Mathf.Sin(impactAge*65)*.025f*(1-impactAge/.3f);
+   cam.transform.SetPositionAndRotation(eye,q);cam.fieldOfView=lens;
+  }
+  public void ResetPresentation(){if(owned&&cam)cam.fieldOfView=fov;owned=false;if(shadowLight)shadowLight.enabled=false;if(bossSkins!=null)for(int i=0;i<bossSkins.Length;i++)if(bossSkins[i])bossSkins[i].shadowCastingMode=shadowModes[i];poseHandler?.Dispose();poseHandler=null;if(dust)dust.Stop(true,ParticleSystemStopBehavior.StopEmittingAndClear);}
+  void OnDestroy(){ResetPresentation();if(dustMaterial)Destroy(dustMaterial);}
+ }
+}
